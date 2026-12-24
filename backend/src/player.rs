@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -115,6 +115,39 @@ struct QueueEntry {
     track: Track,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+struct Volume {
+    acoustic: u8,
+    generated: u8,
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self {
+            acoustic: 100,
+            generated: 100,
+        }
+    }
+}
+
+impl Volume {
+    fn validate(self) -> Result<Self> {
+        anyhow::ensure!(
+            (25..=100).contains(&self.acoustic),
+            "Acoustic volume must be 25–100%."
+        );
+        anyhow::ensure!(
+            self.generated <= 100,
+            "Generated sounds volume must be 0–100%."
+        );
+        Ok(self)
+    }
+}
+
+fn scale(value: u8, percent: u8) -> u8 {
+    ((u16::from(value) * u16::from(percent) + 50) / 100) as u8
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     status: Phase,
@@ -124,19 +157,30 @@ pub struct Snapshot {
     position: f64,
     duration: f64,
     output: OutputStatus,
+    volume: Volume,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    Play { track_id: String },
-    Enqueue { track_id: String },
-    Remove { entry_id: u64 },
+    Play {
+        track_id: String,
+    },
+    Enqueue {
+        track_id: String,
+    },
+    Remove {
+        entry_id: u64,
+    },
     Pause,
     Resume,
     Stop,
     Next,
     Clear,
+    SetVolume {
+        acoustic: Option<u8>,
+        generated: Option<u8>,
+    },
 }
 
 pub struct Request {
@@ -155,12 +199,17 @@ impl Player {
         catalog: Arc<Catalog>,
         port: Option<&str>,
         shutdown: watch::Receiver<bool>,
-    ) -> Self {
-        let worker = Worker::new(catalog, Output::new(port));
+        volume_path: PathBuf,
+        piano_channel: u8,
+    ) -> Result<Self> {
+        let mut worker = Worker::new(catalog, Output::new(port), volume_path, piano_channel);
+        worker.volume = crate::state::read::<Volume>(&worker.volume_path)?
+            .unwrap_or_default()
+            .validate()?;
         let (state_tx, snapshots) = watch::channel(worker.snapshot());
         let (tx, rx) = mpsc::channel(32);
         tokio::spawn(worker.run(rx, state_tx, shutdown));
-        Self { snapshots, tx }
+        Ok(Self { snapshots, tx })
     }
 
     pub async fn command(&self, command: Command) -> Result<Snapshot, String> {
@@ -202,10 +251,15 @@ struct Worker {
     recent: VecDeque<Track>,
     notes: [[bool; 128]; 16],
     used_channels: [bool; 16],
+    volume_path: PathBuf,
+    volume: Volume,
+    piano_channel: u8,
+    channel_levels: [u8; 16],
+    adjusted_levels: [bool; 16],
 }
 
 impl Worker {
-    fn new(catalog: Arc<Catalog>, output: Output) -> Self {
+    fn new(catalog: Arc<Catalog>, output: Output, volume_path: PathBuf, piano_channel: u8) -> Self {
         Self {
             catalog,
             output,
@@ -216,6 +270,11 @@ impl Worker {
             recent: VecDeque::new(),
             notes: [[false; 128]; 16],
             used_channels: [false; 16],
+            volume_path,
+            volume: Volume::default(),
+            piano_channel,
+            channel_levels: [100; 16],
+            adjusted_levels: [false; 16],
         }
     }
 
@@ -242,6 +301,7 @@ impl Worker {
                 .or_else(|| self.selected.as_ref().map(|t| t.duration))
                 .unwrap_or_default(),
             output: self.output.status.clone(),
+            volume: self.volume,
         }
     }
 
@@ -339,6 +399,42 @@ impl Worker {
                 self.release()?;
             }
             Command::Next => self.next().await?,
+            Command::SetVolume {
+                acoustic,
+                generated,
+            } => {
+                anyhow::ensure!(
+                    acoustic.is_some() || generated.is_some(),
+                    "Choose a volume to change."
+                );
+                let volume = Volume {
+                    acoustic: acoustic.unwrap_or(self.volume.acoustic),
+                    generated: generated.unwrap_or(self.volume.generated),
+                }
+                .validate()?;
+                if volume != self.volume {
+                    let path = self.volume_path.clone();
+                    tokio::task::spawn_blocking(move || crate::state::save(&path, &volume))
+                        .await?
+                        .map_err(|err| {
+                            tracing::warn!(%err, "unable to save volume");
+                            anyhow::anyhow!("Could not save the volume settings.")
+                        })?;
+                    let generated_changed = volume.generated != self.volume.generated;
+                    self.volume = volume;
+                    if generated_changed {
+                        for ch in 0..16 {
+                            if ch != self.piano_channel
+                                && self.used_channels[ch as usize]
+                                && let Err(err) = self.apply_channel_volume(ch)
+                            {
+                                let _ = self.release();
+                                return self.output_failed(err);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -405,10 +501,9 @@ impl Worker {
             return Ok(());
         };
         if let Some(event) = a.timeline.events.get(a.cursor) {
-            let bytes = event.bytes.clone();
+            let mut bytes = event.bytes.clone();
             a.cursor += 1;
-            self.track_note(&bytes);
-            if let Err(err) = (self.output.sink)(&bytes) {
+            if let Err(err) = self.send_event(&mut bytes) {
                 let _ = self.release();
                 return self.output_failed(err);
             }
@@ -418,6 +513,44 @@ impl Worker {
             self.next().await?;
         }
         Ok(())
+    }
+
+    fn apply_channel_volume(&mut self, ch: u8) -> Result<()> {
+        let index = ch as usize;
+        (self.output.sink)(&[
+            0xb0 | ch,
+            7,
+            scale(self.channel_levels[index], self.volume.generated),
+        ])?;
+        self.adjusted_levels[index] = self.volume.generated != 100;
+        Ok(())
+    }
+
+    fn send_event(&mut self, bytes: &mut [u8]) -> Result<()> {
+        let ch = bytes[0] & 0x0f;
+        let index = ch as usize;
+        match bytes {
+            [status, _, velocity]
+                if ch == self.piano_channel && *status & 0xf0 == 0x90 && *velocity != 0 =>
+            {
+                *velocity = scale(*velocity, self.volume.acoustic).max(1);
+            }
+            [status, 7, value] if ch != self.piano_channel && *status & 0xf0 == 0xb0 => {
+                self.channel_levels[index] = *value;
+                *value = scale(*value, self.volume.generated);
+                self.adjusted_levels[index] = self.volume.generated != 100;
+            }
+            _ => {
+                if ch != self.piano_channel
+                    && self.volume.generated != 100
+                    && !self.adjusted_levels[index]
+                {
+                    self.apply_channel_volume(ch)?;
+                }
+            }
+        }
+        self.track_note(bytes);
+        (self.output.sink)(bytes)
     }
 
     fn track_note(&mut self, bytes: &[u8]) {
@@ -459,6 +592,12 @@ impl Worker {
             if let Err(e) = sink(&[0xb0 | ch, 123, 0]) {
                 error = Some(e);
             }
+            if self.adjusted_levels[channel] {
+                if let Err(e) = sink(&[0xb0 | ch, 7, self.channel_levels[channel]]) {
+                    error = Some(e);
+                }
+                self.adjusted_levels[channel] = false;
+            }
             *used = false;
         }
         if let Some(err) = error {
@@ -489,6 +628,68 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    #[tokio::test]
+    async fn controls_are_independent_and_saved_without_emitting_midi_while_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(Catalog::scan(tmp.path()).unwrap());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let messages = sent.clone();
+        let mut out = Output::new(None);
+        out.sink = Box::new(move |m| {
+            messages.lock().unwrap().push(m.to_vec());
+            Ok(())
+        });
+        let path = tmp.path().join("volume.json");
+        let mut worker = Worker::new(catalog, out, path.clone(), 0);
+        worker
+            .handle(Command::SetVolume {
+                acoustic: Some(50),
+                generated: None,
+            })
+            .await
+            .unwrap();
+        worker
+            .handle(Command::SetVolume {
+                acoustic: None,
+                generated: Some(0),
+            })
+            .await
+            .unwrap();
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(
+            crate::state::read::<Volume>(&path).unwrap().unwrap(),
+            Volume {
+                acoustic: 50,
+                generated: 0
+            }
+        );
+        worker.send_event(&mut [0x90, 60, 90]).unwrap();
+        worker.send_event(&mut [0x90, 61, 1]).unwrap();
+        worker.send_event(&mut [0x90, 60, 0]).unwrap();
+        worker.send_event(&mut [0xb1, 7, 85]).unwrap();
+        worker.send_event(&mut [0x91, 60, 90]).unwrap();
+        worker
+            .handle(Command::SetVolume {
+                acoustic: None,
+                generated: Some(50),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                vec![0x90, 60, 45],
+                vec![0x90, 61, 1],
+                vec![0x90, 60, 0],
+                vec![0xb1, 7, 0],
+                vec![0x91, 60, 90],
+                vec![0xb1, 7, 43]
+            ]
+        );
+        worker.release().unwrap();
+        assert_eq!(sent.lock().unwrap().last().unwrap(), &[0xb1, 7, 85]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn pause_interrupts_long_rest_and_releases_notes_and_pedals() {
         let tmp = tempfile::tempdir().unwrap();
@@ -500,7 +701,7 @@ mod tests {
             messages.lock().unwrap().push(m.to_vec());
             Ok(())
         });
-        let mut worker = Worker::new(catalog, out);
+        let mut worker = Worker::new(catalog, out, tmp.path().join("volume.json"), 0);
         let track = Track {
             id: "t".into(),
             title: "Long rest".into(),

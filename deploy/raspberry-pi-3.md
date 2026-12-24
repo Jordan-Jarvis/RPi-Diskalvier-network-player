@@ -1,6 +1,8 @@
-# Raspberry Pi 3 deployment (prepared, not yet installed)
+# Raspberry Pi 3 deployment
 
 This runbook covers Raspberry Pi 3 Model B setup. Preserve the original music library and PostgreSQL data before any reimage. Never restore a PostgreSQL data directory in place or point a different major PostgreSQL version at it.
+
+If the service is already installed, use the [SSH update guide](ssh-updates.md); do not reimage the card.
 
 ## Compatibility gate
 

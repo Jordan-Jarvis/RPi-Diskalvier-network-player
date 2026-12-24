@@ -1,6 +1,8 @@
+mod auth;
 mod catalog;
 mod midi;
 mod player;
+mod state;
 
 use anyhow::{Context, Result};
 use axum::{
@@ -11,14 +13,13 @@ use axum::{
         IntoResponse, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::get,
+    routing::{get, post},
 };
 use catalog::Catalog;
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
-use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
@@ -74,13 +75,15 @@ enum Mode {
     },
     /// Print the exact MIDI output names available to this user.
     ListPorts,
+    /// Set the player password interactively with the service stopped.
+    SetPassword,
 }
 
 #[derive(Clone)]
 struct App {
     catalog: Arc<Catalog>,
     player: player::Player,
-    access_key: Option<Arc<str>>,
+    auth: auth::Auth,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -103,6 +106,9 @@ async fn main() -> Result<()> {
     if matches!(command, Mode::ListPorts) {
         return player::list_ports();
     }
+    if matches!(command, Mode::SetPassword) {
+        return auth::set_password(&state::directory());
+    }
     let mut catalog =
         tokio::task::spawn_blocking(move || Catalog::scan(&library.music_root)).await??;
     if let Some(url) = library.database_url {
@@ -118,18 +124,16 @@ async fn main() -> Result<()> {
         println!();
         return Ok(());
     };
-    let access_key = std::env::var("DISKLAVIER_ACCESS_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-        .map(Arc::<str>::from);
-    if !bind.ip().is_loopback() || midi_port.is_some() {
-        anyhow::ensure!(
-            access_key
-                .as_ref()
-                .is_some_and(|key| key.len() >= 24 && HeaderValue::from_str(key).is_ok()),
-            "set DISKLAVIER_ACCESS_KEY (at least 24 characters) before exposing LAN controls or enabling physical MIDI"
-        );
-    }
+    let state_dir = state::directory();
+    let auth = auth::Auth::load(&state_dir)?;
+    let piano_channel: u8 = std::env::var("DISKLAVIER_PIANO_CHANNEL")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .context("invalid DISKLAVIER_PIANO_CHANNEL")?;
+    anyhow::ensure!(
+        (1..=16).contains(&piano_channel),
+        "DISKLAVIER_PIANO_CHANNEL must be 1–16"
+    );
     anyhow::ensure!(
         web_root.join("index.html").is_file(),
         "web assets are missing under {}; run npm ci and npm run build in web/",
@@ -140,7 +144,13 @@ async fn main() -> Result<()> {
         .with_context(|| format!("listen on {bind}"))?;
     let (end, shutdown) = watch::channel(false);
     let catalog = Arc::new(catalog);
-    let player = player::Player::start(catalog.clone(), midi_port.as_deref(), shutdown.clone());
+    let player = player::Player::start(
+        catalog.clone(),
+        midi_port.as_deref(),
+        shutdown.clone(),
+        state_dir.join("volume.json"),
+        piano_channel - 1,
+    )?;
     let mut worker = player.snapshots.clone();
     let app = Router::new()
         .route("/health", get(health))
@@ -148,11 +158,16 @@ async fn main() -> Result<()> {
         .route("/api/collections", get(collections))
         .route("/api/tracks", get(tracks))
         .route("/api/tracks/{id}", get(track))
+        .route("/api/auth/status", get(auth::status))
+        .route("/api/auth/setup", post(auth::setup))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/password", post(auth::change))
         .route("/api/player", get(player_state).post(player_command))
         .route("/api/player/events", get(events))
         .route("/api/{*path}", get(api_not_found))
         .fallback_service(ServeDir::new(web_root))
-        .with_state(App { catalog: catalog.clone(), player, access_key, shutdown })
+        .with_state(App { catalog: catalog.clone(), player, auth, shutdown })
         .layer(DefaultBodyLimit::max(4096))
         .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")))
         .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
@@ -162,9 +177,12 @@ async fn main() -> Result<()> {
         shutdown_signal().await;
         end.send_replace(true);
     };
-    axum::serve(listener, app)
-        .with_graceful_shutdown(signal)
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(signal)
+    .await?;
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while worker.changed().await.is_ok() {}
     })
@@ -183,7 +201,9 @@ async fn shutdown_signal() {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
+    Json(
+        json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "build": std::env::var("DISKLAVIER_BUILD").unwrap_or_else(|_| "local".into())}),
+    )
 }
 async fn api_not_found() -> ApiError {
     error(StatusCode::NOT_FOUND, "API route not found.")
@@ -192,7 +212,7 @@ async fn api_not_found() -> ApiError {
 async fn library_summary(State(app): State<App>) -> Json<Value> {
     let r = &app.catalog.report;
     Json(
-        json!({ "source": r.source, "track_count": r.playable_tracks, "file_count": r.midi_files, "collection_count": app.catalog.collections.len(), "issue_count": r.issues.len(), "requires_key": app.access_key.is_some() }),
+        json!({ "source": r.source, "track_count": r.playable_tracks, "file_count": r.midi_files, "collection_count": app.catalog.collections.len(), "issue_count": r.issues.len() }),
     )
 }
 
@@ -246,11 +266,7 @@ async fn player_state(State(app): State<App>) -> impl IntoResponse {
     )
 }
 
-async fn player_command(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Json(command): Json<player::Command>,
-) -> Result<impl IntoResponse, ApiError> {
+fn require_control(headers: &HeaderMap) -> Result<(), ApiError> {
     if headers
         .get("x-disklavier-control")
         .and_then(|v| v.to_str().ok())
@@ -264,17 +280,17 @@ async fn player_command(
             "Open the player directly to send controls.",
         ));
     }
-    if let Some(key) = app.access_key {
-        let given = headers
-            .get("x-disklavier-key")
-            .map(|h| h.as_bytes())
-            .unwrap_or_default();
-        if !bool::from(given.ct_eq(key.as_bytes())) {
-            return Err(error(
-                StatusCode::UNAUTHORIZED,
-                "Enter the player access key in Settings.",
-            ));
-        }
+    Ok(())
+}
+
+async fn player_command(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(command): Json<player::Command>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control(&headers)?;
+    if !app.auth.unlocked(&headers) {
+        return Err(auth::locked());
     }
     let snapshot = app
         .player

@@ -1,8 +1,26 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const headers = { "x-disklavier-control": "1" };
 
+const password = "local test piano password";
+
+async function signIn(page: Page) {
+  const settings = page.getByRole("navigation", { name: "Session" }).getByRole("button", { name: "Settings" });
+  await settings.click();
+  await page.getByLabel("Player password").fill(password);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+}
+
+test.beforeAll(async ({ request }) => {
+  expect((await request.post("/api/player", { headers, data: { action: "stop" } })).status()).toBe(401);
+  expect((await request.post("/api/auth/setup", { headers: { ...headers, host: "piano.invalid" }, data: { password } })).status()).toBe(403);
+  const setup = await request.post("/api/auth/setup", { headers, data: { password } });
+  expect([200, 409]).toContain(setup.status());
+});
+
 test.beforeEach(async ({ request }) => {
+  expect((await request.post("/api/auth/login", { headers, data: { password } })).ok()).toBeTruthy();
   for (const action of ["stop", "clear"]) {
     const response = await request.post("/api/player", {
       headers,
@@ -17,6 +35,8 @@ test("browses the real library and syncs play, next, pause, resume and stop acro
   page,
 }) => {
   await page.goto("/");
+  await signIn(page);
+  await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Home" }).click();
   const second = await browser.newContext({
     baseURL: test.info().project.use.baseURL,
   });
@@ -84,8 +104,10 @@ test("works at phone width with no third-party requests", async ({ page }) => {
       offsite.push(req.url());
   });
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
+  await signIn(page);
+  await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Home" }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
   const navigation = page.getByRole("navigation", {
     name: "Mobile navigation",
   });
@@ -161,4 +183,32 @@ test("a stale queue entry cannot remove a different copy of the same track", asy
   const state = await (await request.get("/api/player")).json();
   expect(state.queue).toHaveLength(1);
   expect(state.queue[0].id).not.toBe(remove.entry_id);
+});
+
+
+test("syncs independent sliders and revokes other sessions on password change", async ({ page, request }) => {
+  await page.goto("/");
+  await signIn(page);
+  const acoustic = page.getByRole("slider", { name: /Acoustic piano/ });
+  const generated = page.getByRole("slider", { name: /Generated sounds/ });
+  await acoustic.focus();
+  await acoustic.press("Home");
+  await page.getByRole("button", { name: "Apply acoustic piano volume" }).click();
+  await expect.poll(async () => (await (await request.get("/api/player")).json()).volume.acoustic).toBe(25);
+  await expect(acoustic).toHaveValue("25");
+  await expect(generated).toHaveValue("100");
+  await expect(generated).toBeEnabled();
+  await generated.focus();
+  await generated.press("Home");
+  await page.getByRole("button", { name: "Apply generated sounds volume" }).click();
+  await expect.poll(async () => (await (await request.get("/api/player")).json()).volume).toEqual({ acoustic: 25, generated: 0 });
+  await page.getByRole("button", { name: "Change password" }).click();
+  await page.getByLabel("Current password").fill(password);
+  await page.getByLabel("New player password").fill("different local test password");
+  await page.getByLabel("Confirm password").fill("different local test password");
+  await page.getByRole("button", { name: "Change password", exact: true }).click();
+  await expect(page.getByText(/other browsers were signed out/)).toBeVisible();
+  expect((await request.post("/api/player", { headers, data: { action: "stop" } })).status()).toBe(401);
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(acoustic).toBeDisabled();
 });

@@ -17,13 +17,15 @@ import {
   Settings2,
   SkipForward,
   Square,
+  Volume2,
   X,
 } from "lucide-react";
 import "@fontsource-variable/dm-sans";
 import "@fontsource-variable/playfair-display";
 import { Emblem, HeroArt, Sleeve } from "./art";
-import { control, duration, read } from "./api";
-import type { Collection, Command, Library, Page, Player, Track } from "./api";
+import { ApiError, control, duration, read } from "./api";
+import type { Auth, Collection, Command, Library, Page, Player, Track, Volume } from "./api";
+import { PasswordSettings, VolumeSlider } from "./settings";
 import "./style.css";
 
 type View = "home" | "search" | "library" | "settings";
@@ -65,10 +67,16 @@ function App() {
     null,
   );
   const [busy, setBusy] = useState(false);
-  const [key, setKey] = useState(
-    () => sessionStorage.getItem("disklavier-key") ?? "",
-  );
-  const [keyInput, setKeyInput] = useState(key);
+  const [auth, setAuth] = useState<Auth | null>(null);
+  useEffect(() => {
+    // Never reuse a credential from the legacy client.
+    try { sessionStorage.removeItem("disklavier-key"); } catch { /* storage disabled */ }
+  }, []);
+  useEffect(() => {
+    const abort = new AbortController();
+    read<Auth>("/api/auth/status", abort.signal).then(setAuth).catch(() => {});
+    return () => abort.abort();
+  }, [retry, view, link]);
   const modal = useRef<HTMLDialogElement>(null);
   const commandLock = useRef(false);
   const mainRef = useRef<HTMLElement>(null);
@@ -194,25 +202,28 @@ function App() {
       });
       return;
     }
-    if (library?.requires_key && !key) {
+    if (!auth?.authenticated) {
       navigate("settings");
-      setNotice({
-        text: "Enter your access key to control playback.",
-        error: true,
-      });
-      return;
+      setNotice({ text: "Sign in to use the player controls.", error: true });
+      return false;
     }
     commandLock.current = true;
     setBusy(true);
     try {
-      await control(cmd, key);
+      await control(cmd);
       if (message) setNotice({ text: message, error: false });
+      return true;
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setAuth((prev) => prev && { ...prev, authenticated: false });
+        navigate("settings");
+      }
       setNotice({
         text:
           error instanceof Error ? error.message : "Cannot reach the player.",
         error: true,
       });
+      return false;
     } finally {
       commandLock.current = false;
       setBusy(false);
@@ -810,41 +821,18 @@ function App() {
                     the host for details.
                   </p>
                 </section>
-                {library?.requires_key && (
-                  <section className="setting">
-                    <Settings2 size={22} />
-                    <h2>Playback access</h2>
-                    <p>
-                      Enter the access key from the player’s host configuration.
-                      It is saved for this tab session.
-                    </p>
-                    <label className="key-input">
-                      Access key
-                      <input
-                        type="password"
-                        value={keyInput}
-                        onChange={(e) => setKeyInput(e.target.value)}
-                        autoComplete="off"
-                      />
-                    </label>
-                    <button
-                      className="primary"
-                      onClick={() => {
-                        const value = keyInput.trim();
-                        sessionStorage.setItem("disklavier-key", value);
-                        setKey(value);
-                        setNotice({
-                          text: value
-                            ? "Access key saved for this tab."
-                            : "Access key removed.",
-                          error: false,
-                        });
-                      }}
-                    >
-                      Save access key
-                    </button>
-                  </section>
-                )}
+                <PasswordSettings auth={auth} onChange={setAuth} />
+                <section className="setting">
+                  <Volume2 size={22} />
+                  <h2>Volume</h2>
+                  {player && (["acoustic", "generated"] as const).map((kind: keyof Volume) => (
+                    <VolumeSlider key={kind} kind={kind} value={player.volume[kind]}
+                      disabled={cannotSend || !auth?.authenticated}
+                      onApply={(value) => send({ action: "set_volume", [kind]: value }, "Volume saved.")} />
+                  ))}
+                  <p>Acoustic volume affects new strikes. Generated sounds controls MIDI accompaniment on the other channels. The exact response depends on the piano’s routing.</p>
+                  {!auth?.authenticated && <p>Sign in to change volume.</p>}
+                </section>
                 <section className="setting">
                   <CircleHelp size={22} />
                   <h2>Using the player</h2>
@@ -952,6 +940,7 @@ function App() {
               </p>
               {progress()}
               {transport()}
+              <button className="secondary drawer-queue" onClick={() => navigate("settings")}><Volume2 size={19} /> Volume settings</button>
               <button
                 className="secondary drawer-queue"
                 onClick={() => setPanel("queue")}

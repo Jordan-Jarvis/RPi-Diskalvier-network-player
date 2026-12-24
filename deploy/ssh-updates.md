@@ -1,0 +1,53 @@
+# Update an existing Pi 3 over SSH
+
+No SD-card work is needed. The updater installs the executable and website together under `/opt/disklavier/app/releases`. It does not replace `/srv/disklavier/music`, the database, `/var/lib/disklavier`, or `/etc/disklavier/player.env`. Only install release archives you built or trust: they run with the player's library, state, and MIDI permissions.
+
+## One-time setup
+
+Set up SSH public-key login for your Pi account. If you already have a key for this Pi, skip generation. Otherwise, create a dedicated key without overwriting an existing key:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/disklavier_pi3_deploy
+ssh-copy-id -i ~/.ssh/disklavier_pi3_deploy.pub pi3@disklavier-pi3.local
+```
+
+If `ssh-copy-id` isn't installed, you can append the **public** key over an interactive SSH connection:
+
+```sh
+ssh pi3@disklavier-pi3.local 'umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys' < ~/.ssh/disklavier_pi3_deploy.pub
+```
+
+Add the following entry to your SSH config, or adapt your existing entry. If you set a passphrase, load the key into your SSH agent before doing unattended updates (`ssh-add ~/.ssh/disklavier_pi3_deploy`).
+
+```sshconfig
+Host disklavier-pi3
+    HostName disklavier-pi3.local
+    User pi3
+    IdentityFile ~/.ssh/disklavier_pi3_deploy
+    IdentitiesOnly yes
+```
+
+From the checked-out repo, run `./deploy/bootstrap-pi.sh disklavier-pi3`. Type the Pi’s sudo password into your own terminal when prompted. This installs the release launcher, creates private persistent state for the service, and grants the deploy account passwordless sudo for **only** `systemctl restart disklavier.service`. It does not restart the existing player. The Pi needs `curl`, `flock` (util-linux), `python3`, and the existing Disklavier systemd install.
+
+## Build, update, roll back
+
+```sh
+./deploy/build-release.sh /tmp/disklavier-release.tar.gz
+./deploy/update-pi.sh disklavier-pi3 /tmp/disklavier-release.tar.gz
+# If you need to switch back to the previous packaged release:
+./deploy/update-pi.sh disklavier-pi3 --rollback
+```
+
+The build needs Node 22.12+ and either an ARM64 Linux host with Rust and ALSA development files, or a running ARM64 Lima build VM that mounts the checkout (`DISKLAVIER_BUILD_VM`, default `disklavier-build`). The updater uses SSH batch mode and refuses to switch while the player reports active or paused playback. Keep other controllers idle during the brief restart. The script verifies the build ID, the website, and that previously available MIDI output is still available. On failed checks it restores the previous selection and restarts it. During the **first** update, automatic rollback falls back to the original install; manual rollback requires two packaged releases. Sessions, the queue, and recent plays reset on restart; the password and volume settings persist.
+
+## Set or reset the player password
+
+After the first successful release, run `ssh -t disklavier-pi3 sudo disklavier-passwd` while the piano is idle. Enter a new password at the private prompt. This briefly stops the service; it is not the SSH password. Then sign in from **Settings → Playback access**. The library stays open to browsers without a password. Password changes in Settings sign out other browsers.
+
+Alternatively, for first-time setup, run `ssh -N -L 18079:127.0.0.1:8079 disklavier-pi3`, then open `http://127.0.0.1:18079` on your computer and create the password in Settings. Initial creation from an ordinary LAN page is disabled so a visitor cannot claim an unconfigured player. Use a password you don’t use elsewhere; the LAN site uses HTTP. Never port-forward it to the internet.
+
+The old access-key setting is ignored by the updated player. Leave it in the root-only environment file until you're ready to retire the original fallback. Once that fallback is retired, remove the `DISKLAVIER_ACCESS_KEY` line with `sudoedit /etc/disklavier/player.env` without copying it anywhere.
+
+## Listen-test both volume controls
+
+In **Settings → Volume**, **Acoustic piano** (25–100%) scales the velocity of new strikes on the piano receive channel; it is not a mute. **Generated sounds** (0–100%) scales MIDI channel volume on the other channels. The default acoustic receive channel is 1 (`DISKLAVIER_PIANO_CHANNEL`). These are MIDI controls, not hardware master-volume controls. If the Disklavier also routes channel 1 to its tone generator, the generated slider won't mute that copy; the control unit's routing needs to be verified on the piano. Start with a short familiar track, adjust one slider at a time, and test Stop.

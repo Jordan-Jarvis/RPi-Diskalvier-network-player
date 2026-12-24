@@ -9,7 +9,7 @@ The new player keeps the MIDI library untouched and can read the existing Postgr
 cargo run --locked --manifest-path backend/Cargo.toml -- serve
 ```
 
-Open **http://127.0.0.1:8079/**. Browse, search, play/pause, and queue tracks; this mode sends no MIDI and produces no audio. Multiple tabs share the same player. Ctrl+C stops the server.
+Open **http://127.0.0.1:8079/**. Browse and search without signing in. In **Settings → Playback access**, create a local player password to enable play/pause, queue, and volume. This mode sends no MIDI and produces no audio. Multiple tabs share the same player. Ctrl+C stops the server.
 
 ```sh
 cargo run --locked --manifest-path backend/Cargo.toml -- index --dry-run
@@ -18,7 +18,7 @@ cargo build --locked --manifest-path backend/Cargo.toml
 (cd web && npx playwright install chromium && npm test)
 ```
 
-For an existing PostgreSQL catalog, a LAN install, and physical MIDI, see the [deployment and data preservation guide](deploy/README.md) and the [Raspberry Pi 3 setup notes](deploy/raspberry-pi-3.md). The original Python project is retained below for reference and rollback.
+For an existing PostgreSQL catalog, a LAN install, and physical MIDI, see the [deployment and data preservation guide](deploy/README.md) the [SSH update guide](deploy/ssh-updates.md), and the [Raspberry Pi 3 setup notes](deploy/raspberry-pi-3.md). The original Python project is retained below for reference and rollback.
 
 ## Legacy Python project
 

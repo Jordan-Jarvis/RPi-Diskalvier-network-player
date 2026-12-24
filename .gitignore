@@ -14,3 +14,7 @@ database
 .env
 .env.*
 /deploy/player.env
+
+/state/
+/backend/state/
+/web/state/

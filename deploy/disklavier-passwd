@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+[ "$(id -u)" -eq 0 ] || { echo 'Run with sudo.' >&2; exit 1; }
+[ -x /opt/disklavier/app/current/disklavier-player ] || { echo 'Install the password-enabled release first.' >&2; exit 1; }
+# Stop the service before changing its on-disk password state. Never run the
+# release binary with root privileges.
+/usr/bin/systemctl stop disklavier.service
+trap '/usr/bin/systemctl start disklavier.service' EXIT
+/usr/sbin/runuser -u disklavier -- /usr/bin/env DISKLAVIER_STATE_DIR=/var/lib/disklavier /opt/disklavier/app/current/disklavier-player set-password
+trap - EXIT
+/usr/bin/systemctl start disklavier.service

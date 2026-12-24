@@ -1224,3 +1224,10 @@ main {
     scroll-behavior: auto !important;
   }
 }
+
+.auth-form, .auth-actions { display: flex; flex-wrap: wrap; gap: .7rem; }
+.auth-form .key-input { width: 100%; }
+.volume-setting { display: grid; gap: .35rem; margin: 1rem 0; }
+.volume-setting label { display: flex; justify-content: space-between; gap: .65rem; font-size: .9rem; }
+.volume-setting input { width: 100%; accent-color: #dca464; }
+.volume-setting button { justify-self: start; }
