@@ -80,11 +80,22 @@ test("browses the real library and syncs play, next, pause, resume and stop acro
     await expect(
       page.getByRole("button", { name: /Preview mode/ }),
     ).toBeVisible();
-    await page.getByRole("button", { name: "Play selection" }).click();
+    await page.getByRole("button", { name: "Play nocturnes" }).click();
     await expect(other.getByRole("button", { name: "Pause" })).toBeVisible();
     await expect(
       other.getByRole("button", { name: "Open Now Playing" }),
     ).toContainText(/Nocturne/i);
+    // Play nocturnes queues the rest of them; start this check from an empty queue.
+    const cleared = await page.evaluate(async () =>
+      (
+        await fetch("/api/player", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-disklavier-control": "1" },
+          body: JSON.stringify({ action: "clear" }),
+        })
+      ).status,
+    );
+    expect(cleared).toBe(200);
 
     await page
       .getByRole("navigation", { name: "Main navigation" })
@@ -471,6 +482,19 @@ test("play_all needs a login and rejects unknown collections and long searches",
   expect((await playerState(request)).queue_total).toBe(0);
 });
 
+test("a signed-out visitor gets a Sign in button and can list skipped files", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByRole("banner").getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  await expect(page.getByLabel("Player password")).toBeFocused();
+  // Index problems are a disclosure, loaded only when opened.
+  await page.getByText(/^3 files skipped/).click();
+  await expect(page.getByText("empty.mid")).toBeVisible();
+  await expect(page.getByText("legacy reset fixture; not listed as a track")).toBeVisible();
+});
+
 test("syncs independent sliders and revokes other sessions on password change", async ({
   page,
   request,
@@ -481,9 +505,6 @@ test("syncs independent sliders and revokes other sessions on password change", 
   const generated = page.getByRole("slider", { name: /Generated sounds/ });
   await acoustic.focus();
   await acoustic.press("Home");
-  await page
-    .getByRole("button", { name: "Apply acoustic piano volume" })
-    .click();
   await expect
     .poll(
       async () =>
@@ -495,9 +516,6 @@ test("syncs independent sliders and revokes other sessions on password change", 
   await expect(generated).toBeEnabled();
   await generated.focus();
   await generated.press("Home");
-  await page
-    .getByRole("button", { name: "Apply generated sounds volume" })
-    .click();
   await expect
     .poll(async () => (await (await request.get("/api/player")).json()).volume)
     .toEqual({ acoustic: 25, generated: 0 });

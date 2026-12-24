@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   ArrowRight,
   ChevronRight,
-  CircleHelp,
   FolderInput,
   FolderPlus,
   House,
@@ -40,7 +39,16 @@ import type {
   Volume,
 } from "./api";
 import { CollectionPanel, MovePanel, UploadPanel } from "./library";
-import { PasswordSettings, VolumeSlider } from "./settings";
+import {
+  More,
+  PasswordSettings,
+  SettingRow,
+  SettingsGroup,
+  SkippedFiles,
+  VolumeSlider,
+  passwordField,
+} from "./settings";
+import { Menu } from "./ui";
 import "./style.css";
 
 type PlayScope = {
@@ -69,7 +77,7 @@ const descriptions = [
 const number = new Intl.NumberFormat();
 const trackCount = (n: number) =>
   `${number.format(n)} ${n === 1 ? "track" : "tracks"}`;
-const pageSize = 36;
+const pageSize = 50;
 
 function App() {
   const [view, setView] = useState<View>("home");
@@ -173,7 +181,18 @@ function App() {
       () => {
         read<Page>(`/api/tracks?${params}`, abort.signal)
           .then((value) => {
-            setResult(value);
+            // "Show more" keeps the earlier pages and adds this one after them.
+            setResult((prev) =>
+              page > 0 && prev
+                ? {
+                    total: value.total,
+                    tracks: [
+                      ...prev.tracks.slice(0, page * pageSize),
+                      ...value.tracks,
+                    ],
+                  }
+                : value,
+            );
             setTrackError("");
           })
           .catch((error) => {
@@ -327,8 +346,17 @@ function App() {
     void send({ action: "enqueue", track_id: t.id }, "Added to Up Next");
   }
   function signInToEdit() {
-    navigate("settings");
+    focusSignIn();
     setNotice({ text: "Sign in to change the library.", error: true });
+  }
+  function focusSignIn() {
+    navigate("settings");
+    // The form renders with the settings page; focus it once it is there.
+    window.setTimeout(() => {
+      const field = document.getElementById(passwordField);
+      field?.scrollIntoView({ block: "center" });
+      field?.focus({ preventScroll: true });
+    }, 60);
   }
   function openPanel(next: "upload" | "new" | "rename" | "move") {
     if (!auth?.authenticated) return signInToEdit();
@@ -381,12 +409,12 @@ function App() {
       </div>
     );
   }
-  function tracks(items: Track[]) {
+  function tracks(items: Track[], showCollection = true) {
     return (
       <ul className="tracks">
         {items.map((track, i) => (
           <li
-            className={`track-row${active?.id === track.id && status !== "idle" ? " is-active" : ""}${editable ? " has-move" : ""}`}
+            className={`track-row${active?.id === track.id && status !== "idle" ? " is-active" : ""}${editable ? " has-menu" : ""}`}
             key={track.id}
           >
             <button
@@ -400,9 +428,7 @@ function App() {
                 <Radio size={18} />
               ) : (
                 <>
-                  <span>
-                    {String(i + 1 + page * pageSize).padStart(2, "0")}
-                  </span>
+                  <span>{String(i + 1).padStart(2, "0")}</span>
                   <Play
                     className="row-play-icon"
                     size={16}
@@ -413,30 +439,32 @@ function App() {
             </button>
             <div className="track-title">
               <strong>{track.title}</strong>
-              <small>{track.collection}</small>
+              {showCollection && <small>{track.collection}</small>}
             </div>
             <span className="track-time">{duration(track.duration)}</span>
             <button
               className="icon queue-add"
               aria-label={`Add ${track.title} to queue`}
-              title="Add to queue"
+              title="Add to Up Next"
               disabled={cannotSend}
               onClick={() => add(track)}
             >
               <ListPlus size={19} />
             </button>
             {editable && (
-              <button
-                className="icon row-move"
-                aria-label={`Move ${track.title} to another collection`}
-                title="Move to another collection"
-                onClick={() => {
-                  setMoving(track);
-                  openPanel("move");
-                }}
-              >
-                <FolderInput size={19} />
-              </button>
+              <Menu
+                label={`More actions for ${track.title}`}
+                items={[
+                  {
+                    label: "Move to another collection",
+                    icon: <FolderInput size={17} />,
+                    onSelect: () => {
+                      setMoving(track);
+                      openPanel("move");
+                    },
+                  },
+                ]}
+              />
             )}
           </li>
         ))}
@@ -604,24 +632,6 @@ function App() {
             Settings
           </button>
         </nav>
-        <button className="side-device" onClick={() => navigate("settings")}>
-          <span className="device-icon">
-            <Emblem size={24} />
-          </span>
-          <span>
-            <strong>{preview ? "Preview output" : "Disklavier"}</strong>
-            <small>
-              <i
-                className={`dot ${link === "live" && !outputBlocked ? "ready" : ""}`}
-              />
-              {preview
-                ? "No piano connected"
-                : outputBlocked
-                  ? "Output unavailable"
-                  : "MIDI output ready"}
-            </small>
-          </span>
-        </button>
       </aside>
       <div className="page-wrap">
         <header className="topbar">
@@ -640,22 +650,20 @@ function App() {
             {collection?.name ?? nav.find((n) => n.id === view)?.label}
           </span>
           <div className="top-actions">
+            {auth?.configured && !auth.authenticated && view !== "settings" && (
+              <button className="primary small" onClick={focusSignIn}>
+                Sign in
+              </button>
+            )}
             <button
               className="status-chip"
+              title="Player status and settings"
               onClick={() => navigate("settings")}
             >
               <i
-                className={`dot ${link === "live" && !outputBlocked ? "ready" : ""}`}
+                className={`dot ${link === "live" && !outputBlocked ? "ready" : outputBlocked ? "bad" : ""}`}
               />
               {connectionText}
-            </button>
-            <button
-              aria-label="Settings"
-              title="Settings"
-              className="icon top-settings"
-              onClick={() => navigate("settings")}
-            >
-              <Settings2 size={18} />
             </button>
           </div>
         </header>
@@ -673,13 +681,9 @@ function App() {
           )}
           {view === "home" && (
             <>
-              <section className="page-heading home-heading">
+              <section className="page-heading home-heading compact">
                 <div>
-                  <p className="eyebrow">
-                    <span /> LOCAL MIDI LIBRARY
-                  </p>
                   <h1>Piano Room</h1>
-                  <p>Browse your library and play it on your Disklavier.</p>
                 </div>
                 {library && (
                   <span className="library-count">
@@ -692,9 +696,7 @@ function App() {
               <section className="hero" aria-label="Featured collection">
                 <HeroArt />
                 <div className="hero-content">
-                  <p className="eyebrow">
-                    <span /> FEATURED COLLECTION
-                  </p>
+                  <p className="eyebrow">Featured collection</p>
                   <h2>
                     {featured?.name === "Chopin" || !featured ? (
                       <>
@@ -713,13 +715,26 @@ function App() {
                   <div className="hero-actions">
                     <button
                       className="primary"
-                      disabled={cannotSend || outputBlocked || !picks[0]}
+                      disabled={playDisabled || !featured || !picks.length}
                       onClick={() =>
-                        picks[0] &&
-                        void send({ action: "play", track_id: picks[0].id })
+                        featured &&
+                        playAll(
+                          featured.name === "Chopin"
+                            ? {
+                                collection: featured,
+                                q: "nocturne",
+                                count: nocturnes.length,
+                                name: "Chopin nocturnes",
+                                playLabel: "",
+                                shuffleLabel: "",
+                              }
+                            : scopeOf(featured),
+                          false,
+                        )
                       }
                     >
-                      <Play size={15} fill="currentColor" /> Play selection
+                      <Play size={15} fill="currentColor" />
+                      {featured?.name === "Chopin" ? "Play nocturnes" : `Play ${featured?.name ?? "collection"}`}
                     </button>
                     <button
                       className="hero-link"
@@ -730,7 +745,6 @@ function App() {
                     </button>
                   </div>
                 </div>
-                <span className="hero-index">01 / THE PIANO COLLECTION</span>
               </section>
               <section className="home-section">
                 <div className="section-heading">
@@ -785,47 +799,61 @@ function App() {
           )}
           {view === "library" && (
             <>
-              <section className="page-heading">
-                <div>
-                  {collection ? (
-                    <button
-                      className="text-button back"
-                      onClick={() => navigate("library")}
-                    >
-                      <ArrowLeft size={16} /> Your library
-                    </button>
-                  ) : (
-                    <p className="eyebrow">
-                      <span /> THE COLLECTION
-                    </p>
-                  )}
-                  <h1>{collection?.name ?? "Your library"}</h1>
-                  <p>
-                    {collection
-                      ? `${trackCount(collection.track_count)} · ${collection.kind === "playlist" ? "Saved playlist" : "MIDI collection"}`
-                      : "Browse folders and saved playlists."}
-                  </p>
-                  {collection && playAllButtons(scopeOf(collection))}
-                  {collection && editable && collection.kind === "folder" && (
-                    <div className="collection-tools">
-                      <button
-                        className="text-button"
-                        onClick={() => {
-                          setUploadTo(collection.id);
-                          openPanel("upload");
-                        }}
-                      >
-                        <Upload size={15} /> Add MIDI files
-                      </button>
-                      <button
-                        className="text-button"
-                        onClick={() => openPanel("rename")}
-                      >
-                        <Pencil size={15} /> Rename
-                      </button>
+              {collection ? (
+                <section className="collection-header">
+                  <button
+                    className="text-button back"
+                    onClick={() => navigate("library")}
+                  >
+                    <ArrowLeft size={16} /> Your library
+                  </button>
+                  <div className="collection-hero">
+                    <Sleeve name={collection.name} small />
+                    <div>
+                      <h1>{collection.name}</h1>
+                      <p>
+                        {`${trackCount(collection.track_count)} · ${collection.kind === "playlist" ? "Saved playlist" : "MIDI collection"}`}
+                      </p>
                     </div>
-                  )}
-                  {!collection && editable && (
+                  </div>
+                  <div className="collection-actions">
+                    {playAllButtons(scopeOf(collection))}
+                    {editable && collection.kind === "folder" && (
+                      <>
+                        <button
+                          className="secondary"
+                          onClick={() => {
+                            setUploadTo(collection.id);
+                            openPanel("upload");
+                          }}
+                        >
+                          <Upload size={16} /> Add MIDI files
+                        </button>
+                        <Menu
+                          label="Collection options"
+                          items={[
+                            {
+                              label: "Rename or delete",
+                              icon: <Pencil size={17} />,
+                              onSelect: () => openPanel("rename"),
+                            },
+                          ]}
+                        />
+                      </>
+                    )}
+                  </div>
+                </section>
+              ) : (
+                <section className="page-heading compact">
+                  <div>
+                    <h1>Your library</h1>
+                    <p>
+                      {library
+                        ? `${number.format(library.track_count)} tracks in ${collections.length} collections`
+                        : "Loading…"}
+                    </p>
+                  </div>
+                  {editable && (
                     <div className="action-row">
                       <button
                         className="primary"
@@ -844,9 +872,8 @@ function App() {
                       </button>
                     </div>
                   )}
-                </div>
-                {collection && <Sleeve name={collection.name} small />}
-              </section>
+                </section>
+              )}
               {!collection &&
                 (collections.length ? (
                   cards(collections)
@@ -860,13 +887,9 @@ function App() {
             </>
           )}
           {view === "search" && (
-            <section className="page-heading search-heading">
+            <section className="page-heading search-heading compact">
               <div>
-                <p className="eyebrow">
-                  <span /> FIND A PIECE
-                </p>
                 <h1>Search</h1>
-                <p>Find a piece by title or collection name.</p>
               </div>
               <label className="search-box">
                 <Search size={21} />
@@ -932,12 +955,13 @@ function App() {
                 </div>
               ) : (
                 <>
+                  {view === "search" && (
                   <div className="result-bar">
                     <p className="result-count">
                       {number.format(result.total)}{" "}
                       {result.total === 1 ? "track" : "tracks"}
                     </p>
-                    {view === "search" &&
+                    {
                       playAllButtons(
                         query.trim()
                           ? {
@@ -955,31 +979,20 @@ function App() {
                             },
                       )}
                   </div>
-                  {tracks(result.tracks)}
-                  {result.total > pageSize && (
+                  )}
+                  {tracks(result.tracks, view === "search")}
+                  {result.tracks.length < result.total && (
                     <div className="pager">
-                      <button
-                        className="secondary"
-                        disabled={page === 0}
-                        onClick={() => {
-                          setResult(null);
-                          setPage((n) => n - 1);
-                        }}
-                      >
-                        <ArrowLeft size={16} /> Previous
-                      </button>
                       <span>
-                        Page {page + 1} of {Math.ceil(result.total / pageSize)}
+                        Showing {number.format(result.tracks.length)} of{" "}
+                        {number.format(result.total)}
                       </span>
                       <button
                         className="secondary"
-                        disabled={(page + 1) * pageSize >= result.total}
-                        onClick={() => {
-                          setResult(null);
-                          setPage((n) => n + 1);
-                        }}
+                        disabled={result.tracks.length < (page + 1) * pageSize}
+                        onClick={() => setPage((n) => n + 1)}
                       >
-                        Next <ArrowRight size={16} />
+                        Show more
                       </button>
                     </div>
                   )}
@@ -989,109 +1002,132 @@ function App() {
           )}
           {view === "settings" && (
             <>
-              <section className="page-heading">
+              <section className="page-heading compact">
                 <div>
-                  <p className="eyebrow">
-                    <span /> PLAYER SETUP
-                  </p>
                   <h1>Settings</h1>
-                  <p>Check your connection and manage access to the piano.</p>
+                  <p>Connection, access and volume for this player.</p>
                 </div>
               </section>
-              <div className="settings-grid">
-                <section className="setting">
-                  <Radio size={22} />
-                  <h2>Connections</h2>
-                  <dl>
-                    <div>
-                      <dt>Website</dt>
-                      <dd>{link === "live" ? "Connected" : "Reconnecting"}</dd>
-                    </div>
-                    <div>
-                      <dt>Piano output</dt>
-                      <dd>{player?.output.label ?? "Unknown"}</dd>
-                    </div>
-                  </dl>
-                  <p>
-                    {preview
-                      ? "This preview simulates the piano. Play, pause and queue work, but no MIDI is sent and there is no browser audio."
-                      : (player?.output.error ??
-                        "This player is configured to send MIDI to the selected output. Change the port in the host configuration.")}
-                  </p>
-                </section>
-                <section className="setting">
-                  <LibraryBig size={22} />
-                  <h2>Library</h2>
-                  <dl>
-                    <div>
-                      <dt>Catalog source</dt>
-                      <dd>
-                        {library?.source === "postgres"
-                          ? "PostgreSQL + files"
-                          : "Local files"}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>Playable tracks</dt>
-                      <dd>
-                        {library ? number.format(library.track_count) : "–"}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>Index notices</dt>
-                      <dd>{library?.issue_count ?? "–"}</dd>
-                    </div>
-                    <div>
-                      <dt>Editing on this site</dt>
-                      <dd>{editable ? "On" : "Off"}</dd>
-                    </div>
-                  </dl>
-                  <p>
-                    {editable
-                      ? "Upload MIDI files, make collections and move songs from the Library page. Changes are saved on the player."
-                      : library?.source === "postgres"
-                        ? "The library is read from PostgreSQL, so it can’t be edited here."
-                        : "The player can’t write to its music folder, so editing is off. See the SSH update guide to turn it on."}
-                  </p>
-                </section>
-                <PasswordSettings auth={auth} onChange={setAuth} />
-                <section className="setting">
-                  <Volume2 size={22} />
-                  <h2>Volume</h2>
-                  {player &&
-                    (["acoustic", "generated"] as const).map(
-                      (kind: keyof Volume) => (
-                        <VolumeSlider
-                          key={kind}
-                          kind={kind}
-                          value={player.volume[kind]}
-                          disabled={cannotSend || !auth?.authenticated}
-                          onApply={(value) =>
-                            send(
-                              { action: "set_volume", [kind]: value },
-                              "Volume saved.",
-                            )
-                          }
-                        />
-                      ),
+              <div className="settings-stack">
+                <SettingsGroup title="Piano">
+                  <SettingRow
+                    icon={
+                      <i
+                        className={`dot big ${link === "live" && !outputBlocked ? "ready" : outputBlocked ? "bad" : ""}`}
+                      />
+                    }
+                    title={
+                      link !== "live"
+                        ? "Reconnecting to the player"
+                        : preview
+                          ? "Preview mode"
+                          : outputBlocked
+                            ? "MIDI output unavailable"
+                            : "Ready to play"
+                    }
+                    detail={
+                      preview
+                        ? "Simulated: no MIDI is sent and there is no browser audio."
+                        : player?.output.label
+                    }
+                  >
+                    {!preview && player?.output.error && (
+                      <p className="setting-note warn" role="alert">
+                        {player.output.error}
+                      </p>
                     )}
-                  <p>
-                    Acoustic volume affects new strikes. Generated sounds
-                    controls MIDI accompaniment on the other channels. The exact
-                    response depends on the piano’s routing.
-                  </p>
-                  {!auth?.authenticated && <p>Sign in to change volume.</p>}
-                </section>
-                <section className="setting">
-                  <CircleHelp size={22} />
-                  <h2>Using the player</h2>
-                  <p>
-                    Play now starts a piece immediately. Up Next is shared by
-                    everyone using this player. If the piano becomes
-                    unresponsive, use its local controls and check the MIDI
-                    connection.
-                  </p>
-                </section>
+                    <More label="Troubleshooting">
+                      <p>
+                        If the website works but the piano is silent, check that
+                        playback isn’t paused, then the USB MIDI adapter and the
+                        piano’s power, MIDI IN cable and receive channel. The
+                        player reconnects to the adapter on its own. If notes stay
+                        held, use the piano’s local controls.
+                      </p>
+                      <p>
+                        Up Next is shared by everyone using this player. Change
+                        the MIDI port in the player’s host configuration.
+                      </p>
+                    </More>
+                  </SettingRow>
+                </SettingsGroup>
+                <PasswordSettings auth={auth} onChange={setAuth} />
+                <SettingsGroup title="Volume">
+                  <SettingRow
+                    title="Levels"
+                    detail={
+                      auth?.authenticated
+                        ? "Changes save automatically."
+                        : "Sign in under Playback access to change volume."
+                    }
+                  >
+                    {player &&
+                      (["acoustic", "generated"] as const).map(
+                        (kind: keyof Volume) => (
+                          <VolumeSlider
+                            key={kind}
+                            kind={kind}
+                            value={player.volume[kind]}
+                            disabled={cannotSend || !auth?.authenticated}
+                            onApply={(value) =>
+                              send(
+                                { action: "set_volume", [kind]: value },
+                                "Volume saved.",
+                              )
+                            }
+                          />
+                        ),
+                      )}
+                    <More label="How volume works">
+                      <p>
+                        Acoustic piano scales how hard new notes strike (25–100%);
+                        it isn’t a mute. Generated sounds scales MIDI
+                        accompaniment on the other channels. The exact response
+                        depends on the piano’s routing.
+                      </p>
+                    </More>
+                  </SettingRow>
+                </SettingsGroup>
+                <SettingsGroup title="Library">
+                  <SettingRow
+                    icon={<LibraryBig size={19} />}
+                    title={
+                      library
+                        ? `${number.format(library.track_count)} tracks in ${library.collection_count} collections`
+                        : "Loading library…"
+                    }
+                    detail={
+                      library?.source === "postgres"
+                        ? "From PostgreSQL and files · read-only"
+                        : editable
+                          ? "From local files · editing on"
+                          : "From local files · editing off"
+                    }
+                    action={
+                      editable ? (
+                        <button
+                          className="secondary small"
+                          onClick={() => navigate("library")}
+                        >
+                          Manage
+                        </button>
+                      ) : null
+                    }
+                  >
+                    {!!library?.issue_count && (
+                      <SkippedFiles count={library.issue_count} />
+                    )}
+                    {library && !editable && (
+                      <More label="Why can’t I edit?">
+                        <p>
+                          {library.source === "postgres"
+                            ? "The library is read from PostgreSQL, so moving or renaming files here would break its records."
+                            : "The player can’t write to its music folder. Follow “Add songs and collections from the website” in the SSH update guide to turn editing on."}
+                        </p>
+                      </More>
+                    )}
+                  </SettingRow>
+                </SettingsGroup>
               </div>
             </>
           )}

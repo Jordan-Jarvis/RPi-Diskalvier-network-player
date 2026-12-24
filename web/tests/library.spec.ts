@@ -204,7 +204,10 @@ test("a song can be moved to another collection", async ({ page, request }) => {
   await openLibrary(page);
   await page.getByRole("button", { name: /^Party Mix/ }).click();
   await page
-    .getByRole("button", { name: "Move Silent Night to another collection" })
+    .getByRole("button", { name: "More actions for Silent Night" })
+    .click();
+  await page
+    .getByRole("menuitem", { name: "Move to another collection" })
     .click();
   const form = panel(page, "Move song");
   await expect(form.getByText("Now in Party Mix")).toBeVisible();
@@ -226,7 +229,8 @@ test("collections can be renamed, and only empty ones deleted", async ({
 }) => {
   await openLibrary(page);
   await page.getByRole("button", { name: /^Party Mix/ }).click();
-  await page.getByRole("button", { name: "Rename" }).click();
+  await page.getByRole("button", { name: "Collection options" }).click();
+  await page.getByRole("menuitem", { name: "Rename or delete" }).click();
   const form = panel(page, "Rename collection");
   // A name that is taken is refused and nothing changes.
   await form.getByLabel("Collection name").fill("carols");
@@ -266,7 +270,8 @@ test("collections can be renamed, and only empty ones deleted", async ({
     .getByRole("button", { name: "Create collection" })
     .click();
   await expect(page.getByRole("heading", { name: "Scratch" })).toBeVisible();
-  await page.getByRole("button", { name: "Rename" }).click();
+  await page.getByRole("button", { name: "Collection options" }).click();
+  await page.getByRole("menuitem", { name: "Rename or delete" }).click();
   const scratch = panel(page, "Rename collection");
   await scratch.getByRole("button", { name: "Delete collection" }).click();
   await scratch.getByRole("button", { name: "Keep it" }).click();

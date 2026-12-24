@@ -108,6 +108,8 @@ fn error(code: StatusCode, message: impl Into<String>) -> ApiError {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        // The journal stores raw escape codes, so colour only an interactive terminal.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "disklavier_player=info".into()),
@@ -183,6 +185,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/library", get(library_summary))
+        .route("/api/library/issues", get(library_issues))
         .route("/api/library/collections", post(create_collection))
         .route("/api/library/collections/{id}", delete(delete_collection))
         .route("/api/library/collections/{id}/rename", post(rename_collection))
@@ -254,6 +257,11 @@ async fn library_summary(State(app): State<App>) -> Json<Value> {
     Json(
         json!({ "source": r.source, "track_count": r.playable_tracks, "file_count": r.midi_files, "collection_count": catalog.collections.len(), "issue_count": r.issues.len(), "editable": app.library.editable() }),
     )
+}
+
+/// Files the index skipped and why, so the website can show them on request.
+async fn library_issues(State(app): State<App>) -> Json<Vec<catalog::Issue>> {
+    Json(app.library.snapshot().report.issues.clone())
 }
 
 async fn collections(State(app): State<App>) -> Json<Vec<catalog::Collection>> {
