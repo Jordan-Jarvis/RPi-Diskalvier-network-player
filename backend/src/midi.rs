@@ -17,7 +17,21 @@ pub struct Timeline {
     pub bpm: u32,
 }
 
+pub(crate) struct Metadata {
+    pub duration: Duration,
+    pub bpm: u32,
+    pub has_channel_events: bool,
+}
+
 pub fn read(path: &Path) -> Result<Timeline> {
+    parse(&read_bytes(path)?)
+}
+
+pub(crate) fn inspect(path: &Path) -> Result<Metadata> {
+    analyze(&read_bytes(path)?, false).map(|(metadata, _)| metadata)
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     fs::File::open(path)?
         .take(FILE_LIMIT + 1)
@@ -25,10 +39,19 @@ pub fn read(path: &Path) -> Result<Timeline> {
     if data.len() as u64 > FILE_LIMIT {
         bail!("MIDI file exceeds the 8 MiB limit");
     }
-    parse(&data)
+    Ok(data)
 }
 
 pub(crate) fn parse(data: &[u8]) -> Result<Timeline> {
+    let (metadata, events) = analyze(data, true)?;
+    Ok(Timeline {
+        events,
+        duration: metadata.duration,
+        bpm: metadata.bpm,
+    })
+}
+
+fn analyze(data: &[u8], playback: bool) -> Result<(Metadata, Vec<Event>)> {
     let smf = Smf::parse(data).context("invalid Standard MIDI File")?;
     let Timing::Metrical(resolution) = smf.header.timing else {
         bail!("SMPTE timing is not supported yet")
@@ -38,12 +61,27 @@ pub(crate) fn parse(data: &[u8]) -> Result<Timeline> {
         bail!("expected a Type 0 or Type 1 MIDI file with metrical timing and a track");
     }
     let mut merged = Vec::new();
+    let mut end_tick = 0;
+    let mut has_channel_events = false;
     for (track_index, track) in smf.tracks.iter().enumerate() {
         let mut tick = 0_u64;
         for (order, event) in track.iter().enumerate() {
             tick += u64::from(event.delta.as_int());
-            merged.push((tick, track_index, order, event.kind));
+            match event.kind {
+                TrackEventKind::Meta(MetaMessage::Tempo(value)) if value.as_int() > 0 => {
+                    merged.push((tick, track_index, order, event.kind));
+                }
+                TrackEventKind::Midi { .. } => {
+                    has_channel_events = true;
+                    if playback {
+                        merged.push((tick, track_index, order, event.kind));
+                    }
+                }
+                // Do not forward vendor-specific SysEx/escape or file metadata.
+                _ => {}
+            }
         }
+        end_tick = end_tick.max(tick);
     }
     merged.sort_unstable_by_key(|&(tick, track, order, _)| (tick, track, order));
     let mut position = 0_u64;
@@ -69,15 +107,16 @@ pub(crate) fn parse(data: &[u8]) -> Result<Timeline> {
                     bytes,
                 });
             }
-            // Do not forward vendor-specific SysEx/escape or file metadata to the instrument.
             _ => {}
         }
     }
-    Ok(Timeline {
-        events,
+    nanos_scaled += u128::from(end_tick - position) * u128::from(tempo) * 1000;
+    let metadata = Metadata {
         duration: as_duration(nanos_scaled / ppqn)?,
         bpm: (60_000_000 + initial_tempo / 2) / initial_tempo,
-    })
+        has_channel_events,
+    };
+    Ok((metadata, events))
 }
 
 fn as_duration(nanoseconds: u128) -> Result<Duration> {
@@ -112,12 +151,18 @@ pub(crate) mod tests {
         let notes = [
             0, 0x90, 60, 90, 0x81, 0x40, 0x90, 60, 0, 0x60, 0xff, 0x2f, 0,
         ];
-        let timeline = parse(&fixture(&[&tempo, &notes])).unwrap();
+        let data = fixture(&[&tempo, &notes]);
+        let timeline = parse(&data).unwrap();
         assert_eq!(timeline.bpm, 120);
         assert_eq!(timeline.events[0].at, Duration::ZERO);
         assert_eq!(timeline.events[1].at, Duration::from_millis(1500));
         assert_eq!(timeline.events[1].bytes, [0x90, 60, 0]);
         assert_eq!(timeline.duration, Duration::from_millis(2500));
+        let (metadata, events) = analyze(&data, false).unwrap();
+        assert!(events.is_empty());
+        assert!(metadata.has_channel_events);
+        assert_eq!(metadata.duration, timeline.duration);
+        assert_eq!(metadata.bpm, timeline.bpm);
     }
 
     #[test]

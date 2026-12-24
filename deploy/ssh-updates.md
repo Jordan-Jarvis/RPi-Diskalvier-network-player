@@ -40,6 +40,17 @@ From the checked-out repo, run `./deploy/bootstrap-pi.sh disklavier-pi3`. Type t
 
 The build needs Node 22.12+ and either an ARM64 Linux host with Rust and ALSA development files, or a running ARM64 Lima build VM that mounts the checkout (`DISKLAVIER_BUILD_VM`, default `disklavier-build`). The updater uses SSH batch mode and refuses to switch while the player reports active or paused playback. Keep other controllers idle during the brief restart. The script verifies the build ID, the website, and that previously available MIDI output is still available. On failed checks it restores the previous selection and restarts it. During the **first** update, automatic rollback falls back to the original install; manual rollback requires two packaged releases. Sessions, the queue, and recent plays reset on restart; the password and volume settings persist.
 
+## Diagnose an outage or recover a failed unit
+
+```sh
+ssh disklavier-pi3 'systemctl status disklavier.service --no-pager; journalctl -u disklavier.service -b -n 80 --no-pager'
+curl -fsS --max-time 5 http://disklavier-pi3.local:8079/health
+```
+
+`systemctl` can show `active` while the service is still indexing the library. Wait for `Disklavier web player ready` in the journal. HTTP health confirms the website is up; it does not confirm playback or the piano. If the website loads but the piano is silent, look for **Paused** (press **Resume** to continue), then check **Settings → Connections**, the USB adapter, and the piano's power, MIDI IN cable and receive channel. A detected USB port does not prove the piano is receiving MIDI. The player retries a missing port or detected write failure without automatically resuming playback.
+
+If the unit is `failed` or `inactive`, HTTP health is unreachable, and a previous packaged release exists, run `./deploy/update-pi.sh disklavier-pi3 --recover`. This requires the updated helper installed by `bootstrap-pi.sh`. It does not override the normal playback guard on an active or starting unit. The failed release stays on disk for inspection but is no longer offered as a rollback target. Use the journal to investigate before attempting recovery.
+
 ## Set or reset the player password
 
 After the first successful release, run `ssh -t disklavier-pi3 sudo disklavier-passwd` while the piano is idle. Enter a new password at the private prompt. This briefly stops the service; it is not the SSH password. Then sign in from **Settings → Playback access**. The library stays open to browsers without a password. Password changes in Settings sign out other browsers.

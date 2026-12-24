@@ -5,25 +5,46 @@ set -eu
 umask 022
 [ "$(id -u)" -ne 0 ] || { echo 'Do not run release uploads as root.' >&2; exit 1; }
 app=${DISKLAVIER_UPDATE_ROOT:-/opt/disklavier/app}
-mode=${1:?Expected install or rollback}
+mode=${1:?Expected install, rollback or recover}
 arg=${2:-}
 health=${DISKLAVIER_UPDATE_URL:-http://127.0.0.1:8079}
 exec 9>"$app/.deploy.lock"
 flock -n 9 || { echo 'Another deploy is in progress.' >&2; exit 1; }
 
 player_status() {
-    curl -fsS --max-time 3 "$health/api/player" | python3 -c '
+    response=$(curl -fsS --max-time 3 "$health/api/player") || return 1
+    printf '%s\n' "$response" | python3 -c '
 import json,sys
 p=json.load(sys.stdin)
-print(p["status"],p["output"]["mode"],p["output"]["available"])'
+print(p["status"],p["output"]["mode"],p["output"]["available"])' 2>/dev/null
 }
-initial=$(player_status) || {
-    echo 'Could not confirm playback is idle. No change made.' >&2; exit 1;
+recovery_state() {
+    state=$(systemctl show --property=ActiveState --value disklavier.service) || return 1
+    case "$state" in
+        failed|inactive) ;;
+        *) echo "Service state is $state; offline recovery requires failed or inactive." >&2; return 1;;
+    esac
+    if curl -fsS --max-time 2 "$health/health" >/dev/null 2>&1; then
+        echo 'The player still answers health checks; offline recovery refused.' >&2
+        return 1
+    fi
+    return 0
 }
-case "$initial" in
-    idle\ *) ;;
-    *) echo "Player is not idle. Stop playback first; no change made." >&2; exit 1;;
-esac
+
+safe_to_switch() {
+    if [ "$mode" = recover ]; then
+        recovery_state
+    else
+        current=$(player_status) || {
+            echo 'Could not confirm playback is idle. No change made.' >&2; return 1;
+        }
+        case "$current" in
+            idle\ *) printf '%s\n' "$current" ;;
+            *) echo 'Player is not idle. Stop playback first; no change made.' >&2; return 1;;
+        esac
+    fi
+}
+initial=$(safe_to_switch) || exit 1
 
 # Gracefully updated using a single rename on the same filesystem.
 switch() {
@@ -81,16 +102,13 @@ case "$mode" in
         mkdir -p -- "$app/releases"
         mv -T -- "$scratch/release" "$app/$target"
         ;;
-    rollback)
+    rollback|recover)
         target=$(readlink "$app/previous") || { echo 'No previous password-enabled release.' >&2; exit 1; }
         build=$(cat "$app/$target/BUILD")
         ;;
     *) exit 2 ;;
 esac
-case "$(player_status)" in
-    idle\ *) ;;
-    *) echo "Player is no longer idle; no switch made." >&2; exit 1;;
-esac
+safe_to_switch >/dev/null || exit 1
 switched=yes
 switch current "$target"
 sudo -n /usr/bin/systemctl restart disklavier.service 9>&-
@@ -105,6 +123,11 @@ case "$initial" in
         esac
         ;;
 esac
-switch previous "$old"
+if [ "$mode" = recover ]; then
+    # The former current release was offline; do not offer it as a healthy rollback target.
+    switch previous ''
+else
+    switch previous "$old"
+fi
 switched=no
 printf 'Release %s is healthy.\n' "$build"

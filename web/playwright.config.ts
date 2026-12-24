@@ -32,7 +32,7 @@ if (!worker) {
 }
 
 const server = (name: string, music: string, port: number) => ({
-  command: `env -u DISKLAVIER_DATABASE_URL -u DISKLAVIER_MIDI_PORT DISKLAVIER_STATE_DIR="${join(scratch, name)}" ../backend/target/debug/disklavier-player serve --music-root "${music}" --web-root dist --bind 127.0.0.1:${port}`,
+  command: `env -u DISKLAVIER_DATABASE_URL -u DISKLAVIER_MIDI_PORT -u DISKLAVIER_MIDI_PORT_PREFIX DISKLAVIER_STATE_DIR="${join(scratch, name)}" ../backend/target/debug/disklavier-player serve --music-root "${music}" --web-root dist --bind 127.0.0.1:${port}`,
   url: `http://127.0.0.1:${port}/health`,
   reuseExistingServer: false,
 });

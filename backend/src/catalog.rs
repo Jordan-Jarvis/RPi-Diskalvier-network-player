@@ -167,8 +167,8 @@ impl Catalog {
                     .issue(name, "legacy reset fixture; not listed as a track");
                 continue;
             }
-            let timeline = match midi::read(entry.path()) {
-                Ok(value) if !value.events.is_empty() && value.duration.as_nanos() > 0 => value,
+            let metadata = match midi::inspect(entry.path()) {
+                Ok(value) if value.has_channel_events && !value.duration.is_zero() => value,
                 Ok(_) => {
                     catalog.report.issue(name, "no timed MIDI channel events");
                     continue;
@@ -209,8 +209,8 @@ impl Catalog {
                 ),
                 collection_id: folder.id,
                 collection: folder.name,
-                duration: timeline.duration.as_secs_f64(),
-                bpm: timeline.bpm,
+                duration: metadata.duration.as_secs_f64(),
+                bpm: metadata.bpm,
                 rating,
                 play_count: None,
                 path: relative.to_owned(),

@@ -10,7 +10,9 @@ binary=$release/disklavier-player
 DISKLAVIER_BUILD=$(cat "$release/BUILD")
 DISKLAVIER_WEB_ROOT=$release/web
 export DISKLAVIER_BUILD DISKLAVIER_WEB_ROOT
-if [ -n "${DISKLAVIER_MIDI_PORT_PREFIX:-}" ]; then
+# Older packaged releases still expect an exact name, so preserve rollback support.
+if [ -n "${DISKLAVIER_MIDI_PORT_PREFIX:-}" ] &&
+    ! "$binary" serve --help | grep -q -- '--midi-port-prefix'; then
     port=""
     tries=0
     while [ "$tries" -lt 20 ]; do
@@ -20,6 +22,7 @@ if [ -n "${DISKLAVIER_MIDI_PORT_PREFIX:-}" ]; then
         tries=$((tries + 1))
         sleep 1
     done
+    [ -n "$port" ] || printf '%s\n' 'No unique MIDI output matched the configured prefix; starting the web player anyway.' >&2
     DISKLAVIER_MIDI_PORT=${port:-$DISKLAVIER_MIDI_PORT_PREFIX}
     export DISKLAVIER_MIDI_PORT
 fi

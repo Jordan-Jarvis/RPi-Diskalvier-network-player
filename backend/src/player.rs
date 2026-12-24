@@ -20,73 +20,128 @@ pub struct OutputStatus {
 }
 
 type MidiSink = dyn FnMut(&[u8]) -> Result<()> + Send;
+type MidiConnector = dyn Fn() -> Result<(String, Box<MidiSink>)> + Send;
+
+const MIDI_RETRY: Duration = Duration::from_secs(3);
 
 struct Output {
     status: OutputStatus,
     sink: Box<MidiSink>,
+    connector: Option<Box<MidiConnector>>,
 }
 
 impl Output {
-    fn new(port: Option<&str>) -> Self {
-        match port {
-            None => Self {
-                status: OutputStatus {
-                    mode: "simulation",
-                    label: "Preview output".into(),
+    fn new(port: Option<&str>, prefix: Option<&str>) -> Self {
+        let (query, is_prefix) = match (port, prefix) {
+            // The previous release launcher passes both after resolving the prefix itself.
+            (_, Some(prefix)) => (prefix, true),
+            (Some(port), None) => (port, false),
+            (None, None) => {
+                return Self {
+                    status: OutputStatus {
+                        mode: "simulation",
+                        label: "Preview output".into(),
+                        available: true,
+                        error: None,
+                    },
+                    sink: Box::new(|_| Ok(())),
+                    connector: None,
+                };
+            }
+        };
+        let label = query.to_owned();
+        #[cfg(feature = "midi-output")]
+        let connector: Option<Box<MidiConnector>> = {
+            let query = label.clone();
+            Some(Box::new(move || connect(&query, is_prefix)))
+        };
+        #[cfg(not(feature = "midi-output"))]
+        let connector = {
+            let _ = is_prefix;
+            None
+        };
+        let mut output = Self::unavailable(label, connector);
+        if output.connector.is_some() {
+            output.retry();
+        } else {
+            tracing::warn!(output = %output.status.label, "MIDI output configured but not supported by this build");
+            output.status.error = Some("This build does not include MIDI output.".into());
+        }
+        output
+    }
+
+    fn unavailable(label: String, connector: Option<Box<MidiConnector>>) -> Self {
+        Self {
+            status: OutputStatus {
+                mode: "midi",
+                label,
+                available: false,
+                error: None,
+            },
+            sink: Box::new(|_| bail!("MIDI output is unavailable")),
+            connector,
+        }
+    }
+
+    fn retry(&mut self) -> bool {
+        let Some(connector) = &self.connector else {
+            return false;
+        };
+        match connector() {
+            Ok((label, sink)) => {
+                tracing::info!(output = %label, "MIDI output connected");
+                self.sink = sink;
+                self.status = OutputStatus {
+                    mode: "midi",
+                    label,
                     available: true,
                     error: None,
-                },
-                sink: Box::new(|_| Ok(())),
-            },
-            Some(query) => {
-                let create = || -> Result<Self> {
-                    #[cfg(feature = "midi-output")]
-                    {
-                        let midi = midir::MidiOutput::new("Disklavier Player")?;
-                        let matches: Vec<_> = midi
-                            .ports()
-                            .into_iter()
-                            .filter_map(|port| {
-                                let name = midi.port_name(&port).ok()?;
-                                (name == query).then_some((port, name))
-                            })
-                            .collect();
-                        anyhow::ensure!(
-                            matches.len() == 1,
-                            "expected one exact MIDI port match; run list-ports"
-                        );
-                        let (port, name) = matches.into_iter().next().unwrap();
-                        let mut connection =
-                            midi.connect(&port, "Disklavier Player").map_err(|e| {
-                                anyhow::anyhow!("could not connect to MIDI output: {e}")
-                            })?;
-                        Ok(Self {
-                            status: OutputStatus {
-                                mode: "midi",
-                                label: name,
-                                available: true,
-                                error: None,
-                            },
-                            sink: Box::new(move |bytes| {
-                                connection.send(bytes).context("MIDI send failed")
-                            }),
-                        })
-                    }
-                    #[cfg(not(feature = "midi-output"))]
-                    bail!("this build does not include the midi-output feature");
                 };
-                create().unwrap_or_else(|error| Self {
-                    status: OutputStatus {
-                        mode: "midi",
-                        label: query.into(),
-                        available: false,
-                        error: Some(error.to_string()),
-                    },
-                    sink: Box::new(|_| bail!("MIDI output is unavailable")),
-                })
+                true
+            }
+            Err(err) => {
+                let message = format!(
+                    "{err}. Check the USB MIDI adapter and configured port; the player will retry. If any notes remain held, use the piano's local controls."
+                );
+                if self.status.error.as_deref() == Some(&message) {
+                    return false;
+                }
+                tracing::warn!(%err, output = %self.status.label, "MIDI output unavailable; retrying");
+                self.status.error = Some(message);
+                true
             }
         }
     }
+}
+
+#[cfg(feature = "midi-output")]
+fn connect(query: &str, is_prefix: bool) -> Result<(String, Box<MidiSink>)> {
+    anyhow::ensure!(!query.is_empty(), "MIDI port name or prefix is empty");
+    let midi =
+        midir::MidiOutput::new("Disklavier Player").context("Could not open the MIDI system")?;
+    let mut ports = midi.ports().into_iter().filter_map(|port| {
+        let name = midi.port_name(&port).ok()?;
+        let matches = if is_prefix {
+            name.starts_with(query)
+        } else {
+            name == query
+        };
+        matches.then_some((port, name))
+    });
+    let (port, name) = ports
+        .next()
+        .context("Configured MIDI output was not found")?;
+    anyhow::ensure!(
+        ports.next().is_none(),
+        "Configured MIDI output matches multiple ports"
+    );
+    let mut connection = midi
+        .connect(&port, "Disklavier Player")
+        .map_err(|err| anyhow::anyhow!("Could not connect to MIDI output: {err}"))?;
+    Ok((
+        name,
+        Box::new(move |bytes| connection.send(bytes).context("MIDI send failed")),
+    ))
 }
 
 pub fn list_ports() -> Result<()> {
@@ -240,11 +295,17 @@ impl Player {
     pub fn start(
         library: Library,
         port: Option<&str>,
+        prefix: Option<&str>,
         shutdown: watch::Receiver<bool>,
         volume_path: PathBuf,
         piano_channel: u8,
     ) -> Result<Self> {
-        let mut worker = Worker::new(library, Output::new(port), volume_path, piano_channel);
+        let mut worker = Worker::new(
+            library,
+            Output::new(port, prefix),
+            volume_path,
+            piano_channel,
+        );
         worker.volume = crate::state::read::<Volume>(&worker.volume_path)?
             .unwrap_or_default()
             .validate()?;
@@ -320,14 +381,17 @@ impl Worker {
         }
     }
 
-    fn snapshot(&self) -> Snapshot {
-        let status = match &self.active {
+    fn phase(&self) -> Phase {
+        match &self.active {
             None => Phase::Idle,
             Some(a) if a.started.is_some() => Phase::Playing,
             _ => Phase::Paused,
-        };
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
         Snapshot {
-            status,
+            status: self.phase(),
             track: self.selected.clone(),
             queue: self.queue.iter().take(QUEUE_VIEW).cloned().collect(),
             queue_total: self.queue.len(),
@@ -358,6 +422,8 @@ impl Worker {
         let mut library_changes = self.library.subscribe();
         let mut update = tokio::time::interval(Duration::from_millis(400));
         update.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut retry = tokio::time::interval_at(Instant::now() + MIDI_RETRY, MIDI_RETRY);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let deadline = self.active.as_ref().and_then(|a| {
                 a.started.map(|start| {
@@ -375,8 +441,12 @@ impl Worker {
                 _ = shutdown.changed() => break,
                 request = rx.recv() => {
                     let Some(Request { command, reply }) = request else { break };
+                    let before = self.phase();
                     let result = self.handle(command).await.map_err(|e| e.to_string());
                     let snapshot = self.snapshot();
+                    if before != snapshot.status {
+                        tracing::info!(from = ?before, to = ?snapshot.status, "Playback state changed after a control request");
+                    }
                     states.send_replace(snapshot.clone());
                     let _ = reply.send(result.map(|_| snapshot));
                 }
@@ -391,6 +461,11 @@ impl Worker {
                 }
                 _ = library_changes.changed() => {
                     states.send_replace(self.snapshot());
+                }
+                _ = retry.tick(), if self.output.connector.is_some() => {
+                    if !self.output.status.available && self.output.retry() {
+                        states.send_replace(self.snapshot());
+                    }
                 }
                 _ = update.tick() => {
                     if self.active.as_ref().is_some_and(|a| a.started.is_some()) { states.send_replace(self.snapshot()); }
@@ -709,7 +784,8 @@ impl Worker {
         tracing::error!(%err, "MIDI device unavailable");
         self.active = None;
         self.output.status.available = false;
-        self.output.status.error = Some("MIDI delivery failed. Check the adapter and restart the player. If notes remain held, use the piano's local controls.".into());
+        self.output.sink = Box::new(|_| bail!("MIDI output is unavailable"));
+        self.output.status.error = Some("MIDI delivery failed. Check the adapter; the player will retry without restarting playback. If notes remain held, use the piano's local controls.".into());
         bail!("MIDI output failed; check the connection.")
     }
 }
@@ -728,13 +804,58 @@ mod tests {
     use crate::catalog::Catalog;
     use std::sync::{Arc, Mutex};
 
+    #[tokio::test(start_paused = true)]
+    async fn missing_midi_output_is_retried_without_starting_playback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::new(Catalog::scan(tmp.path()).unwrap());
+        let attempts = Arc::new(Mutex::new(0));
+        let calls = attempts.clone();
+        let sent = Arc::new(Mutex::new(0));
+        let messages = sent.clone();
+        let connector: Box<MidiConnector> = Box::new(move || {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            if *calls < 3 {
+                bail!("Adapter missing");
+            }
+            let messages = messages.clone();
+            Ok((
+                "USB Midi 21:0".into(),
+                Box::new(move |_| {
+                    *messages.lock().unwrap() += 1;
+                    Ok(())
+                }),
+            ))
+        });
+        let mut output = Output::unavailable("USB Midi".into(), Some(connector));
+        assert!(output.retry());
+        assert!(!output.status.available);
+        let worker = Worker::new(library, output, tmp.path().join("volume.json"), 0);
+        let (states, mut snapshots) = watch::channel(worker.snapshot());
+        let (_tx, rx) = mpsc::channel(1);
+        let (stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(worker.run(rx, states, shutdown));
+        let state =
+            tokio::time::timeout(MIDI_RETRY * 3, snapshots.wait_for(|s| s.output.available))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(state.output.label, "USB Midi 21:0");
+        assert!(state.output.error.is_none());
+        assert_eq!(state.status, Phase::Idle);
+        drop(state);
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn controls_are_independent_and_saved_without_emitting_midi_while_idle() {
         let tmp = tempfile::tempdir().unwrap();
         let library = Library::new(Catalog::scan(tmp.path()).unwrap());
         let sent = Arc::new(Mutex::new(Vec::new()));
         let messages = sent.clone();
-        let mut out = Output::new(None);
+        let mut out = Output::new(None, None);
         out.sink = Box::new(move |m| {
             messages.lock().unwrap().push(m.to_vec());
             Ok(())
@@ -796,7 +917,7 @@ mod tests {
         let library = Library::new(Catalog::scan(tmp.path()).unwrap());
         let sent = Arc::new(Mutex::new(Vec::new()));
         let messages = sent.clone();
-        let mut out = Output::new(None);
+        let mut out = Output::new(None, None);
         out.sink = Box::new(move |m| {
             messages.lock().unwrap().push(m.to_vec());
             Ok(())
@@ -877,7 +998,7 @@ mod tests {
     fn worker_for(library: &Library, state: &tempfile::TempDir) -> Worker {
         Worker::new(
             library.clone(),
-            Output::new(None),
+            Output::new(None, None),
             state.path().join("volume.json"),
             0,
         )

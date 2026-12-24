@@ -1,6 +1,6 @@
 #!/bin/sh
-# Offline updater rehearsal on Linux with the actual ARM64 player, in simulation.
-# Usage: deploy/test-release.sh /path/to/arm64-release.tar.gz
+# Offline updater rehearsal on Linux with a native release binary, in simulation.
+# Usage: deploy/test-release.sh /path/to/native-release.tar.gz
 set -eu
 script=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/apply-release.sh
 archive=${1:?Supply a release archive}
@@ -33,11 +33,22 @@ release=$work/initial
 [ ! -L "$work/app/current" ] || release=$(readlink -f "$work/app/current")
 build=$(cat "$release/BUILD")
 DISKLAVIER_BUILD=$build DISKLAVIER_STATE_DIR=$work/state \
-    env -u DISKLAVIER_MIDI_PORT -u DISKLAVIER_DATABASE_URL "$release/disklavier-player" \
+    env -u DISKLAVIER_MIDI_PORT -u DISKLAVIER_MIDI_PORT_PREFIX -u DISKLAVIER_DATABASE_URL "$release/disklavier-player" \
     serve --music-root "$work/music" --web-root "$release/web" --bind 127.0.0.1:18091 > "$work/server.log" 2>&1 </dev/null &
 echo $! > "$work/pid"
 WRAPPER
 chmod +x "$work/bin/sudo"
+cat > "$work/bin/systemctl" <<'WRAPPER'
+#!/bin/sh
+set -eu
+[ "$*" = 'show --property=ActiveState --value disklavier.service' ]
+if [ -f "$DISKLAVIER_TEST_TMP/systemd-state" ]; then
+    cat "$DISKLAVIER_TEST_TMP/systemd-state"
+else
+    printf 'active\n'
+fi
+WRAPPER
+chmod +x "$work/bin/systemctl"
 # Run in an isolated tree with a substitute service restart; no MIDI device is opened.
 printf 'legacy\n' > "$work/initial/BUILD"
 curl -fsS --max-time 1 "$DISKLAVIER_UPDATE_URL/health" >/dev/null 2>&1 && { echo 'Test port in use.' >&2; exit 1; }
@@ -61,4 +72,17 @@ tar -czf "$work/broken.tgz" -C "$work/stage" BUILD disklavier-player web
 if sh "$script" install "$work/broken.tgz"; then echo 'Broken release unexpectedly passed.' >&2; exit 1; fi
 [ "$(readlink "$work/app/current")" = "$first" ]
 curl -fsS "$DISKLAVIER_UPDATE_URL/health" | grep -F "${first#releases/}"
-echo 'Install, explicit rollback, and failed-release recovery passed.'
+if sh "$script" recover; then echo 'Offline recovery accepted an active unit.' >&2; exit 1; fi
+printf 'failed\n' > "$work/systemd-state"
+if sh "$script" recover; then echo 'Offline recovery accepted a live HTTP player.' >&2; exit 1; fi
+kill "$(cat "$work/pid")"
+for i in 1 2 3 4 5; do
+    curl -fsS --max-time 1 "$DISKLAVIER_UPDATE_URL/health" >/dev/null 2>&1 || break
+    sleep 1
+done
+if sh "$script" rollback; then echo 'Normal rollback accepted an unreachable player.' >&2; exit 1; fi
+sh "$script" recover
+[ "$(readlink "$work/app/current")" = releases/second-build ]
+[ ! -L "$work/app/previous" ]
+curl -fsS "$DISKLAVIER_UPDATE_URL/health" | grep -F 'second-build'
+echo 'Install, explicit rollback, failed-release recovery, and guarded offline rollback passed.'

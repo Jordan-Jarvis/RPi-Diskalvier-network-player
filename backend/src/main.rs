@@ -22,7 +22,12 @@ use clap::{Args, Parser, Subcommand};
 use library::Library;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{convert::Infallible, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use tokio::sync::watch;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
@@ -75,6 +80,9 @@ enum Mode {
         web_root: PathBuf,
         #[arg(long, env = "DISKLAVIER_MIDI_PORT")]
         midi_port: Option<String>,
+        /// Match a unique MIDI output prefix instead of relying on a changing ALSA address.
+        #[arg(long, env = "DISKLAVIER_MIDI_PORT_PREFIX")]
+        midi_port_prefix: Option<String>,
     },
     /// Print the exact MIDI output names available to this user.
     ListPorts,
@@ -115,6 +123,10 @@ async fn main() -> Result<()> {
     if matches!(command, Mode::SetPassword) {
         return auth::set_password(&state::directory());
     }
+    let index_started = Instant::now();
+    if matches!(&command, Mode::Serve { .. }) {
+        tracing::info!(music_root = %args.music_root.display(), "Indexing music library");
+    }
     let mut catalog =
         tokio::task::spawn_blocking(move || Catalog::scan(&args.music_root)).await??;
     if let Some(url) = args.database_url {
@@ -124,12 +136,18 @@ async fn main() -> Result<()> {
         bind,
         web_root,
         midi_port,
+        midi_port_prefix,
     } = command
     else {
         serde_json::to_writer_pretty(std::io::stdout(), &catalog.report)?;
         println!();
         return Ok(());
     };
+    tracing::info!(
+        elapsed_ms = index_started.elapsed().as_millis(),
+        tracks = catalog.report.playable_tracks,
+        "Music library indexed"
+    );
     let state_dir = state::directory();
     let auth = auth::Auth::load(&state_dir)?;
     let piano_channel: u8 = std::env::var("DISKLAVIER_PIANO_CHANNEL")
@@ -153,6 +171,9 @@ async fn main() -> Result<()> {
     let player = player::Player::start(
         library.clone(),
         midi_port.as_deref(),
+        midi_port_prefix
+            .as_deref()
+            .filter(|prefix| !prefix.is_empty()),
         shutdown.clone(),
         state_dir.join("volume.json"),
         piano_channel - 1,
@@ -187,7 +208,7 @@ async fn main() -> Result<()> {
         .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")))
         .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
         .layer(TraceLayer::new_for_http());
-    tracing::info!(url = %format!("http://{}", listener.local_addr()?), source = catalog.report.source, tracks = catalog.report.playable_tracks, ignored = catalog.report.issues.len(), editable = library.editable(), "Disklavier preview ready");
+    tracing::info!(url = %format!("http://{}", listener.local_addr()?), source = catalog.report.source, tracks = catalog.report.playable_tracks, ignored = catalog.report.issues.len(), editable = library.editable(), "Disklavier web player ready");
     let signal = async move {
         shutdown_signal().await;
         end.send_replace(true);
@@ -215,9 +236,12 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn health() -> Json<Value> {
-    Json(
-        json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "build": std::env::var("DISKLAVIER_BUILD").unwrap_or_else(|_| "local".into())}),
+async fn health() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(
+            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "build": std::env::var("DISKLAVIER_BUILD").unwrap_or_else(|_| "local".into())}),
+        ),
     )
 }
 async fn api_not_found() -> ApiError {
