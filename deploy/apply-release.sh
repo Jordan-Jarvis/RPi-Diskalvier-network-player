@@ -41,7 +41,7 @@ read_build() {
 }
 wait_for_build() {
     try=0
-    while [ "$try" -lt "${DISKLAVIER_UPDATE_ATTEMPTS:-35}" ]; do
+    while [ "$try" -lt "${DISKLAVIER_UPDATE_ATTEMPTS:-90}" ]; do
         if [ "$(read_build)" = "$1" ]; then return 0; fi
         try=$((try+1))
         sleep 1

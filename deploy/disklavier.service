@@ -26,6 +26,9 @@ ProtectControlGroups=yes
 DevicePolicy=closed
 DeviceAllow=/dev/snd/seq rw
 UMask=0077
+# The website adds, renames and moves songs here. The disklavier account must own this folder
+# (sudo chown -R disklavier:disklavier /srv/disklavier/music). Remove the line for a read-only library.
+ReadWritePaths=-/srv/disklavier/music
 
 [Install]
 WantedBy=multi-user.target

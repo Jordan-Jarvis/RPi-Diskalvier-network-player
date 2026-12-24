@@ -1,10 +1,11 @@
 use crate::{
-    catalog::{Catalog, Track},
+    catalog::Track,
+    library::Library,
     midi::{self, Timeline},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -187,6 +188,7 @@ pub struct Snapshot {
     queue: Vec<QueueEntry>,
     queue_total: usize,
     recent: Vec<Track>,
+    library_version: u64,
     position: f64,
     duration: f64,
     output: OutputStatus,
@@ -236,13 +238,13 @@ pub struct Player {
 
 impl Player {
     pub fn start(
-        catalog: Arc<Catalog>,
+        library: Library,
         port: Option<&str>,
         shutdown: watch::Receiver<bool>,
         volume_path: PathBuf,
         piano_channel: u8,
     ) -> Result<Self> {
-        let mut worker = Worker::new(catalog, Output::new(port), volume_path, piano_channel);
+        let mut worker = Worker::new(library, Output::new(port), volume_path, piano_channel);
         worker.volume = crate::state::read::<Volume>(&worker.volume_path)?
             .unwrap_or_default()
             .validate()?;
@@ -282,7 +284,7 @@ impl Active {
 }
 
 struct Worker {
-    catalog: Arc<Catalog>,
+    library: Library,
     output: Output,
     active: Option<Active>,
     selected: Option<Track>,
@@ -299,9 +301,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(catalog: Arc<Catalog>, output: Output, volume_path: PathBuf, piano_channel: u8) -> Self {
+    fn new(library: Library, output: Output, volume_path: PathBuf, piano_channel: u8) -> Self {
         Self {
-            catalog,
+            library,
             output,
             active: None,
             selected: None,
@@ -330,6 +332,7 @@ impl Worker {
             queue: self.queue.iter().take(QUEUE_VIEW).cloned().collect(),
             queue_total: self.queue.len(),
             recent: self.recent.iter().cloned().collect(),
+            library_version: self.library.version(),
             position: self
                 .active
                 .as_ref()
@@ -352,6 +355,7 @@ impl Worker {
         states: watch::Sender<Snapshot>,
         mut shutdown: watch::Receiver<bool>,
     ) {
+        let mut library_changes = self.library.subscribe();
         let mut update = tokio::time::interval(Duration::from_millis(400));
         update.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -384,6 +388,9 @@ impl Worker {
                     } else if !self.active.as_ref().is_some_and(|a| a.started.is_some()) || self.active.as_ref().is_some_and(|a| a.cursor == 0) {
                         states.send_replace(self.snapshot());
                     }
+                }
+                _ = library_changes.changed() => {
+                    states.send_replace(self.snapshot());
                 }
                 _ = update.tick() => {
                     if self.active.as_ref().is_some_and(|a| a.started.is_some()) { states.send_replace(self.snapshot()); }
@@ -418,16 +425,15 @@ impl Worker {
                     query.chars().count() <= 120,
                     "Search is limited to 120 characters."
                 );
+                let catalog = self.library.snapshot();
                 if let Some(id) = collection.as_deref() {
                     anyhow::ensure!(
-                        self.catalog.collections.iter().any(|c| c.id == id),
+                        catalog.collections.iter().any(|c| c.id == id),
                         "That collection is no longer available."
                     );
                 }
                 // The same order the website lists; nothing changes until the list is valid.
-                let (found, _) = self
-                    .catalog
-                    .browse(collection.as_deref(), query, 0, usize::MAX);
+                let (found, _) = catalog.browse(collection.as_deref(), query, 0, usize::MAX);
                 let mut tracks: Vec<Track> = found.into_iter().cloned().collect();
                 anyhow::ensure!(!tracks.is_empty(), "There are no tracks to play.");
                 if shuffle {
@@ -517,7 +523,8 @@ impl Worker {
     }
 
     fn track(&self, id: &str) -> Result<Track> {
-        self.catalog
+        self.library
+            .snapshot()
             .get(id)
             .cloned()
             .context("Track was not found in this library.")
@@ -527,7 +534,10 @@ impl Worker {
         anyhow::ensure!(self.output.status.available, "MIDI output is unavailable.");
         self.active = None;
         self.release()?;
-        let root = self.catalog.root.clone();
+        let catalog = self.library.snapshot();
+        // The file may have moved since this song was queued; the catalog knows where it is now.
+        let track = catalog.get(&track.id).cloned().unwrap_or(track);
+        let root = catalog.root.clone();
         let path = root.join(&track.path);
         let timeline = tokio::task::spawn_blocking(move || {
             let path = path.canonicalize()?;
@@ -715,12 +725,13 @@ async fn wait_for(deadline: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::catalog::Catalog;
+    use std::sync::{Arc, Mutex};
 
     #[tokio::test]
     async fn controls_are_independent_and_saved_without_emitting_midi_while_idle() {
         let tmp = tempfile::tempdir().unwrap();
-        let catalog = Arc::new(Catalog::scan(tmp.path()).unwrap());
+        let library = Library::new(Catalog::scan(tmp.path()).unwrap());
         let sent = Arc::new(Mutex::new(Vec::new()));
         let messages = sent.clone();
         let mut out = Output::new(None);
@@ -729,7 +740,7 @@ mod tests {
             Ok(())
         });
         let path = tmp.path().join("volume.json");
-        let mut worker = Worker::new(catalog, out, path.clone(), 0);
+        let mut worker = Worker::new(library, out, path.clone(), 0);
         worker
             .handle(Command::SetVolume {
                 acoustic: Some(50),
@@ -782,7 +793,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn pause_interrupts_long_rest_and_releases_notes_and_pedals() {
         let tmp = tempfile::tempdir().unwrap();
-        let catalog = Arc::new(Catalog::scan(tmp.path()).unwrap());
+        let library = Library::new(Catalog::scan(tmp.path()).unwrap());
         let sent = Arc::new(Mutex::new(Vec::new()));
         let messages = sent.clone();
         let mut out = Output::new(None);
@@ -790,7 +801,7 @@ mod tests {
             messages.lock().unwrap().push(m.to_vec());
             Ok(())
         });
-        let mut worker = Worker::new(catalog, out, tmp.path().join("volume.json"), 0);
+        let mut worker = Worker::new(library, out, tmp.path().join("volume.json"), 0);
         let track = Track {
             id: "t".into(),
             title: "Long rest".into(),
@@ -845,7 +856,7 @@ mod tests {
         task.await.unwrap();
     }
 
-    fn library(folders: &[(&str, &[&str])]) -> (tempfile::TempDir, Arc<Catalog>) {
+    fn library(folders: &[(&str, &[&str])]) -> (tempfile::TempDir, Library) {
         let music = tempfile::tempdir().unwrap();
         // One note: on at the start, off after a quarter note.
         let notes = [0, 0x90, 60, 90, 0x60, 0x80, 60, 0, 0, 0xff, 0x2f, 0];
@@ -859,13 +870,13 @@ mod tests {
                 .unwrap();
             }
         }
-        let catalog = Arc::new(Catalog::scan(music.path()).unwrap());
-        (music, catalog)
+        let library = Library::new(Catalog::scan(music.path()).unwrap());
+        (music, library)
     }
 
-    fn worker_for(catalog: &Arc<Catalog>, state: &tempfile::TempDir) -> Worker {
+    fn worker_for(library: &Library, state: &tempfile::TempDir) -> Worker {
         Worker::new(
-            catalog.clone(),
+            library.clone(),
             Output::new(None),
             state.path().join("volume.json"),
             0,
@@ -902,10 +913,11 @@ mod tests {
 
     #[tokio::test]
     async fn play_all_starts_the_first_track_queues_the_rest_and_plays_them_through() {
-        let (_music, catalog) =
+        let (_music, library) =
             library(&[("Carols", &["a", "b", "c", "d"]), ("Jazz", &["e", "f"])]);
+        let catalog = library.snapshot();
         let state = tempfile::tempdir().unwrap();
-        let mut worker = worker_for(&catalog, &state);
+        let mut worker = worker_for(&library, &state);
         let carols = collection_id(&catalog, "Carols");
         let order = listed(&catalog, &carols);
         assert_eq!(order.len(), 4);
@@ -950,9 +962,10 @@ mod tests {
     async fn shuffle_plays_each_track_once_in_a_different_order() {
         let names: Vec<String> = (1..=12).map(|n| format!("song{n:02}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let (_music, catalog) = library(&[("Many", &names)]);
+        let (_music, library) = library(&[("Many", &names)]);
+        let catalog = library.snapshot();
         let state = tempfile::tempdir().unwrap();
-        let mut worker = worker_for(&catalog, &state);
+        let mut worker = worker_for(&library, &state);
         let many = collection_id(&catalog, "Many");
         let listed_order = listed(&catalog, &many);
         let mut sorted = listed_order.clone();
@@ -988,9 +1001,9 @@ mod tests {
 
     #[tokio::test]
     async fn search_results_can_be_played_and_bad_requests_keep_the_queue() {
-        let (_music, catalog) = library(&[("Carols", &["a", "b"]), ("Jazz", &["e", "f", "g"])]);
+        let (_music, library) = library(&[("Carols", &["a", "b"]), ("Jazz", &["e", "f", "g"])]);
         let state = tempfile::tempdir().unwrap();
-        let mut worker = worker_for(&catalog, &state);
+        let mut worker = worker_for(&library, &state);
         worker
             .handle(Command::PlayAll {
                 collection: None,
@@ -1042,9 +1055,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_damaged_file_is_skipped_at_the_start_and_in_the_middle_of_a_playlist() {
-        let (music, catalog) = library(&[("Carols", &["a", "b", "c", "d"])]);
+        let (music, library) = library(&[("Carols", &["a", "b", "c", "d"])]);
+        let catalog = library.snapshot();
         let state = tempfile::tempdir().unwrap();
-        let mut worker = worker_for(&catalog, &state);
+        let mut worker = worker_for(&library, &state);
         let carols = collection_id(&catalog, "Carols");
         let order = listed(&catalog, &carols);
         let damage = |id: &str| {
@@ -1088,9 +1102,10 @@ mod tests {
 
     #[tokio::test]
     async fn large_queues_are_counted_but_only_the_next_tracks_are_published() {
-        let (_music, catalog) = library(&[("Carols", &["a"])]);
+        let (_music, library) = library(&[("Carols", &["a"])]);
+        let catalog = library.snapshot();
         let state = tempfile::tempdir().unwrap();
-        let mut worker = worker_for(&catalog, &state);
+        let mut worker = worker_for(&library, &state);
         let track = catalog.tracks[0].clone();
         worker.queue = (0..QUEUE_LIMIT as u64)
             .map(|id| QueueEntry {
@@ -1109,5 +1124,68 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Queue is full"));
+    }
+
+    #[tokio::test]
+    async fn queued_songs_still_play_after_their_files_move_or_their_collection_is_renamed() {
+        let (_music, library) = library(&[("Carols", &["a", "b"]), ("Jazz", &["c"])]);
+        let catalog = library.snapshot();
+        let state = tempfile::tempdir().unwrap();
+        let mut worker = worker_for(&library, &state);
+        let carols = collection_id(&catalog, "Carols");
+        let jazz = collection_id(&catalog, "Jazz");
+        let order = listed(&catalog, &carols);
+        for id in &order {
+            worker
+                .handle(Command::Enqueue {
+                    track_id: id.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        library.move_track(&order[0], &jazz).await.unwrap();
+        library
+            .rename_collection(&carols, "Winter Carols")
+            .await
+            .unwrap();
+
+        // The first was moved to Jazz, the second sits in the renamed folder: both still play.
+        worker.handle(Command::Next).await.unwrap();
+        assert_eq!(worker.selected.as_ref().unwrap().id, order[0]);
+        assert_eq!(worker.selected.as_ref().unwrap().collection, "Jazz");
+        assert_eq!(worker.snapshot().status, Phase::Playing);
+        worker.handle(Command::Next).await.unwrap();
+        assert_eq!(worker.selected.as_ref().unwrap().id, order[1]);
+        assert_eq!(
+            worker.selected.as_ref().unwrap().collection,
+            "Winter Carols"
+        );
+        assert_eq!(worker.snapshot().status, Phase::Playing);
+        assert_eq!(worker.snapshot().library_version, 2);
+    }
+
+    #[tokio::test]
+    async fn open_pages_are_told_when_the_library_changes() {
+        let (_music, library) = library(&[("Carols", &["a"])]);
+        let state = tempfile::tempdir().unwrap();
+        let worker = worker_for(&library, &state);
+        let (requests, rx) = mpsc::channel(4); // kept open so the worker keeps running
+        let (states, mut published) = watch::channel(worker.snapshot());
+        let (shutdown, stop) = watch::channel(false);
+        let task = tokio::spawn(worker.run(rx, states, stop));
+        assert_eq!(published.borrow().library_version, 0);
+
+        library.create_collection("Party Mix").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            published.wait_for(|snapshot| snapshot.library_version == 1),
+        )
+        .await
+        .expect("the change is published")
+        .unwrap();
+
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        drop(requests);
     }
 }

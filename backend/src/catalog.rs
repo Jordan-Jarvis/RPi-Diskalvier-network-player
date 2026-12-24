@@ -34,13 +34,13 @@ pub struct Collection {
     pub track_ids: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Issue {
     pub path: String,
     pub reason: String,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub source: &'static str,
     pub midi_files: usize,
@@ -52,12 +52,26 @@ pub struct Report {
     pub issues: Vec<Issue>,
 }
 
+/// A directory of the music library. Every folder is a collection, even while it is empty.
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub id: String,
+    /// Directory relative to the music root; empty for loose files in the root itself.
+    pub key: String,
+    pub name: String,
+}
+
+/// IDs stay the same when a song or collection is moved or renamed while the player runs.
+/// They are only derived from paths when the library is scanned, so a fresh scan may differ.
+#[derive(Clone)]
 pub struct Catalog {
     pub tracks: Vec<Track>,
     pub collections: Vec<Collection>,
     pub report: Report,
     pub root: PathBuf,
     by_id: HashMap<String, usize>,
+    folders: Vec<Folder>,
+    playlists: Vec<Collection>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +118,8 @@ impl Catalog {
             },
             root,
             by_id: HashMap::new(),
+            folders: Vec::new(),
+            playlists: Vec::new(),
         };
         for entry in WalkDir::new(&catalog.root)
             .follow_links(false)
@@ -116,6 +132,20 @@ impl Catalog {
                     continue;
                 }
             };
+            if entry.file_type().is_dir() {
+                // Empty folders are collections too; hidden ones are not.
+                if entry.depth() > 0
+                    && let Some(key) = entry
+                        .path()
+                        .strip_prefix(&catalog.root)
+                        .ok()
+                        .and_then(Path::to_str)
+                    && !key.split('/').any(|part| part.starts_with('.'))
+                {
+                    catalog.ensure_folder(key);
+                }
+                continue;
+            }
             if !entry.file_type().is_file()
                 || !entry.path().extension().is_some_and(|ext| {
                     ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi")
@@ -149,12 +179,7 @@ impl Catalog {
                 }
             };
             let folder_key = relative.parent().and_then(Path::to_str).unwrap_or_default();
-            let collection = relative
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|value| value.to_str())
-                .map(collection_name)
-                .unwrap_or_else(|| "Unfiled".into());
+            let folder = catalog.ensure_folder(folder_key);
             let mut sidecar = entry.path().as_os_str().to_owned();
             sidecar.push(".json");
             let rating = match fs::read(sidecar) {
@@ -182,8 +207,8 @@ impl Catalog {
                         .and_then(|s| s.to_str())
                         .unwrap_or(name),
                 ),
-                collection_id: stable_id("folder", folder_key),
-                collection,
+                collection_id: folder.id,
+                collection: folder.name,
                 duration: timeline.duration.as_secs_f64(),
                 bpm: timeline.bpm,
                 rating,
@@ -191,7 +216,7 @@ impl Catalog {
                 path: relative.to_owned(),
             });
         }
-        catalog.rebuild(Vec::new());
+        catalog.rebuild();
         Ok(catalog)
     }
 
@@ -297,11 +322,12 @@ impl Catalog {
                 ),
             }
         }
-        self.rebuild(saved.into_values().collect());
+        self.playlists = saved.into_values().collect();
+        self.rebuild();
         Ok(())
     }
 
-    fn rebuild(&mut self, mut saved: Vec<Collection>) {
+    fn rebuild(&mut self) {
         self.tracks
             .sort_by_cached_key(|t| (t.title.to_lowercase(), t.id.clone()));
         self.by_id = self
@@ -310,26 +336,154 @@ impl Catalog {
             .enumerate()
             .map(|(i, value)| (value.id.clone(), i))
             .collect();
-        let mut folders = HashMap::new();
-        for t in &self.tracks {
-            let collection = folders
-                .entry(t.collection_id.clone())
-                .or_insert_with(|| Collection {
-                    id: t.collection_id.clone(),
-                    name: t.collection.clone(),
-                    kind: "folder",
-                    track_count: 0,
-                    track_ids: Vec::new(),
-                });
-            collection.track_ids.push(t.id.clone());
+        let mut members: HashMap<&str, Vec<String>> = HashMap::new();
+        for track in &self.tracks {
+            members
+                .entry(track.collection_id.as_str())
+                .or_default()
+                .push(track.id.clone());
         }
-        saved.extend(folders.into_values());
-        for collection in &mut saved {
+        let mut collections = self.playlists.clone();
+        for folder in &self.folders {
+            let track_ids = members.remove(folder.id.as_str()).unwrap_or_default();
+            if folder.key.is_empty() && track_ids.is_empty() {
+                continue; // Nothing is loose in the root.
+            }
+            collections.push(Collection {
+                id: folder.id.clone(),
+                name: folder.name.clone(),
+                kind: "folder",
+                track_count: 0,
+                track_ids,
+            });
+        }
+        for collection in &mut collections {
             collection.track_count = collection.track_ids.len();
         }
-        saved.sort_by_cached_key(|c| (c.name.to_lowercase(), c.id.clone()));
-        self.collections = saved;
+        collections.sort_by_cached_key(|c| (c.name.to_lowercase(), c.id.clone()));
+        self.collections = collections;
         self.report.playable_tracks = self.tracks.len();
+    }
+
+    pub fn folder(&self, id: &str) -> Option<&Folder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
+
+    pub fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+
+    pub fn collection(&self, id: &str) -> Option<&Collection> {
+        self.collections.iter().find(|c| c.id == id)
+    }
+
+    fn ensure_folder(&mut self, key: &str) -> Folder {
+        if let Some(folder) = self.folders.iter().find(|f| f.key == key) {
+            return folder.clone();
+        }
+        let name = Path::new(key)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(collection_name)
+            .unwrap_or_else(|| "Unfiled".into());
+        let folder = Folder {
+            id: stable_id("folder", key),
+            key: key.to_owned(),
+            name,
+        };
+        self.folders.push(folder.clone());
+        folder
+    }
+
+    fn fresh_folder_id(&self, key: &str) -> String {
+        let mut id = stable_id("folder", key);
+        let mut attempt = 1;
+        while self.folders.iter().any(|f| f.id == id) {
+            attempt += 1;
+            id = stable_id("folder", &format!("{key}#{attempt}"));
+        }
+        id
+    }
+
+    fn fresh_track_id(&self, path: &str) -> String {
+        let mut id = stable_id("file", path);
+        let mut attempt = 1;
+        while self.by_id.contains_key(&id) {
+            attempt += 1;
+            id = stable_id("file", &format!("{path}#{attempt}"));
+        }
+        id
+    }
+
+    /// Register a new, empty folder that the caller has already created on disk.
+    pub fn add_folder(&mut self, key: &str, name: &str) -> Folder {
+        let folder = Folder {
+            id: self.fresh_folder_id(key),
+            key: key.to_owned(),
+            name: name.to_owned(),
+        };
+        self.folders.push(folder.clone());
+        self.rebuild();
+        folder
+    }
+
+    /// Follow a folder the caller has already renamed on disk, including what is inside it.
+    pub fn rename_folder(&mut self, id: &str, new_key: &str, new_name: &str) {
+        let Some(old_key) = self.folder(id).map(|f| f.key.clone()) else {
+            return;
+        };
+        if old_key.is_empty() {
+            return;
+        }
+        let old = Path::new(&old_key);
+        for folder in &mut self.folders {
+            if let Some(key) = rebase(Path::new(&folder.key), old, new_key) {
+                folder.key = key.to_string_lossy().into_owned();
+            }
+            if folder.id == id {
+                folder.name = new_name.to_owned();
+            }
+        }
+        for track in &mut self.tracks {
+            if let Some(path) = rebase(&track.path, old, new_key) {
+                track.path = path;
+            }
+            if track.collection_id == id {
+                track.collection = new_name.to_owned();
+            }
+        }
+        self.rebuild();
+    }
+
+    pub fn remove_folder(&mut self, id: &str) {
+        self.folders.retain(|f| f.id != id);
+        self.rebuild();
+    }
+
+    /// Add a song the caller has already written; the returned copy carries its final ID.
+    pub fn add_track(&mut self, mut track: Track) -> Track {
+        track.id = self.fresh_track_id(&track.path.to_string_lossy());
+        self.report.midi_files += 1;
+        self.tracks.push(track.clone());
+        self.rebuild();
+        track
+    }
+
+    /// Follow a song file the caller has already moved to `path` inside folder `to`.
+    pub fn move_track(&mut self, id: &str, to: &Folder, path: PathBuf) -> Option<Track> {
+        let index = *self.by_id.get(id)?;
+        let track = &mut self.tracks[index];
+        track.title = title_for(
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&track.title),
+        );
+        track.path = path;
+        track.collection_id = to.id.clone();
+        track.collection = to.name.clone();
+        let moved = track.clone();
+        self.rebuild();
+        Some(moved)
     }
 
     pub fn get(&self, id: &str) -> Option<&Track> {
@@ -375,6 +529,16 @@ impl Catalog {
     }
 }
 
+/// `path` with its leading `old` directory replaced by `new`, if it is inside `old`.
+fn rebase(path: &Path, old: &Path, new: &str) -> Option<PathBuf> {
+    let rest = path.strip_prefix(old).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        PathBuf::from(new)
+    } else {
+        Path::new(new).join(rest)
+    })
+}
+
 fn remap<'a>(path: &'a Path, legacy_root: &Path, actual_root: &Path) -> Option<&'a Path> {
     let relative = if path.is_absolute() {
         path.strip_prefix(legacy_root)
@@ -396,7 +560,7 @@ fn stable_id(namespace: &str, text: &str) -> String {
     format!("{namespace}-{hash}")
 }
 
-fn title_for(value: &str) -> String {
+pub(crate) fn title_for(value: &str) -> String {
     let value = match Path::new(value).extension().and_then(|v| v.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi") => {
             value.get(..value.len() - ext.len() - 1).unwrap_or(value)
@@ -441,7 +605,7 @@ fn title_for(value: &str) -> String {
     }
 }
 
-fn collection_name(value: &str) -> String {
+pub(crate) fn collection_name(value: &str) -> String {
     match value {
         "BACH" => "Bach",
         "LISZT" => "Liszt",
@@ -452,6 +616,8 @@ fn collection_name(value: &str) -> String {
         "Disklavier-Jazz01" => "Disklavier Jazz I",
         "Disklavier-Jazz03" => "Disklavier Jazz III",
         "2002-eCompetition-Winners" => "2002 e-Competition Winners",
+        // Old folder names use dashes for spaces; names that already have spaces are kept as typed.
+        _ if value.contains(' ') => return value.to_owned(),
         _ => return value.replace('-', " "),
     }
     .into()
@@ -485,6 +651,31 @@ mod tests {
         );
         assert_eq!(fs::read(path).unwrap(), MIDI);
     }
+    #[test]
+    fn empty_folders_are_collections_but_hidden_ones_are_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("Party Mix")).unwrap();
+        fs::create_dir(tmp.path().join(".hidden")).unwrap();
+        fs::create_dir_all(tmp.path().join(".hidden/Inside")).unwrap();
+        let dir = tmp.path().join("Jazz-Set");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.mid"), MIDI).unwrap();
+        let catalog = Catalog::scan(tmp.path()).unwrap();
+        let names: Vec<_> = catalog
+            .collections
+            .iter()
+            .map(|c| (c.name.as_str(), c.track_count))
+            .collect();
+        assert_eq!(names, [("Jazz Set", 1), ("Party Mix", 0)]);
+    }
+
+    #[test]
+    fn collection_names_keep_spaces_and_dash_old_folder_names() {
+        assert_eq!(collection_name("Classical-V"), "Classical V");
+        assert_eq!(collection_name("Jazz - Late Night"), "Jazz - Late Night");
+        assert_eq!(collection_name("BACH"), "Bach");
+    }
+
     #[test]
     fn remap_only_accepts_library_paths() {
         let base = Path::new("/app/src/music");

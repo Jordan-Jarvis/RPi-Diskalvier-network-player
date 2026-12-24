@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use midly::{Format, MetaMessage, Smf, Timing, TrackEventKind, live::LiveEvent};
 use std::{fs, io::Read, path::Path, time::Duration};
 
-const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Event {
@@ -28,7 +28,7 @@ pub fn read(path: &Path) -> Result<Timeline> {
     parse(&data)
 }
 
-fn parse(data: &[u8]) -> Result<Timeline> {
+pub(crate) fn parse(data: &[u8]) -> Result<Timeline> {
     let smf = Smf::parse(data).context("invalid Standard MIDI File")?;
     let Timing::Metrical(resolution) = smf.header.timing else {
         bail!("SMPTE timing is not supported yet")

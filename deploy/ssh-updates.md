@@ -1,6 +1,6 @@
 # Update an existing Pi 3 over SSH
 
-No SD-card work is needed. The updater installs the executable and website together under `/opt/disklavier/app/releases`. It does not replace `/srv/disklavier/music`, the database, `/var/lib/disklavier`, or `/etc/disklavier/player.env`. Only install release archives you built or trust: they run with the player's library, state, and MIDI permissions.
+No SD-card work is needed. The updater installs the executable and website together under `/opt/disklavier/app/releases`. It does not replace the songs in `/srv/disklavier/music`, the database, `/var/lib/disklavier`, or `/etc/disklavier/player.env`. Only install release archives you built or trust: they run with the player's library, state, and MIDI permissions.
 
 ## One-time setup
 
@@ -47,6 +47,23 @@ After the first successful release, run `ssh -t disklavier-pi3 sudo disklavier-p
 Alternatively, for first-time setup, run `ssh -N -L 18079:127.0.0.1:8079 disklavier-pi3`, then open `http://127.0.0.1:18079` on your computer and create the password in Settings. Initial creation from an ordinary LAN page is disabled so a visitor cannot claim an unconfigured player. Use a password you don’t use elsewhere; the LAN site uses HTTP. Never port-forward it to the internet.
 
 The old access-key setting is ignored by the updated player. Leave it in the root-only environment file until you're ready to retire the original fallback. Once that fallback is retired, remove the `DISKLAVIER_ACCESS_KEY` line with `sudoedit /etc/disklavier/player.env` without copying it anywhere.
+
+## Add songs and collections from the website
+
+Signed in, the **Library** page has **Upload MIDI** and **New collection**. Each collection page has **Add MIDI files** and **Rename**, and every song row has a **Move** button. Songs are saved as ordinary `.mid` files, one folder per collection, in the player's music folder (`/srv/disklavier/music`). Other devices that have the site open update on their own.
+
+- Nothing is ever overwritten. A different song with the same name is saved as `Name (2).mid`, and the same file added twice is kept once.
+- Only `.mid` and `.midi` files up to 8 MB that contain notes are accepted. Names are cleaned so nothing can leave the music folder.
+- Only an empty collection can be deleted, and nothing in the site deletes songs. Renaming a collection renames its folder; moving a song moves its file and its star-rating file.
+- It works when the library is read from files, as on this Pi. With a connected PostgreSQL catalog the library stays read-only, because renamed or moved files would no longer match its rows.
+
+The player normally can't write to its music folder, so this needs a **one-time** step. Run `./deploy/bootstrap-pi.sh disklavier-pi3` again (it is safe to repeat), then install a release. The script gives the player's account ownership of the music folder and lets the service write there; it refuses to touch anything that isn't clearly a data folder. Afterwards **Settings → Library → Editing on this site** says **On**. If it says **Off**, the one-time step hasn't been applied yet.
+
+Songs you add exist only on the Pi's SD card, so copy the library to your computer now and then:
+
+```sh
+rsync -a disklavier-pi3:/srv/disklavier/music/ ~/Documents/Disklavier-music-backup/
+```
 
 ## Listen-test both volume controls
 

@@ -27,6 +27,29 @@ ExecStart=/opt/disklavier/start-release.sh
 StateDirectory=disklavier
 StateDirectoryMode=0700
 DROPIN
+# Let the website add, rename and move songs. The player's own account has to own the music
+# folder, and the service sandbox has to be told that folder may be written. Only a data folder
+# that is clearly not part of the system is changed, because this runs chown -R as root.
+music=$(sed -n 's/^DISKLAVIER_MUSIC_ROOT=//p' /etc/disklavier/player.env | tail -n 1)
+music=${music#\"}
+music=${music%\"}
+if [ -n "$music" ] && real=$(readlink -f -- "$music") && [ -d "$real" ]; then
+    case "$real" in
+        *[!A-Za-z0-9/._-]*)
+            echo "Library editing not enabled: the music folder path has unusual characters." >&2 ;;
+        /srv/*/*|/mnt/*/*|/media/*/*|/opt/*/*|/var/lib/*/*)
+            chown -R disklavier:disklavier -- "$real"
+            cat > /etc/systemd/system/disklavier.service.d/30-library-write.conf <<DROPIN
+[Service]
+ReadWritePaths=-$real
+DROPIN
+            echo "Library editing enabled for $real." ;;
+        *)
+            echo "Library editing not enabled: $real is not under /srv, /mnt, /media, /opt or /var/lib." >&2 ;;
+    esac
+else
+    echo "Library editing not enabled: the music folder was not found." >&2
+fi
 install -o root -g root -m 0440 "$sudoers" /etc/sudoers.d/disklavier-deploy
 /usr/bin/systemctl daemon-reload
 printf 'SSH updates enabled for %s. The current service was not restarted.\n' "$user"

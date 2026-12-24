@@ -1,5 +1,6 @@
 mod auth;
 mod catalog;
+mod library;
 mod midi;
 mod player;
 mod state;
@@ -7,19 +8,21 @@ mod state;
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use catalog::Catalog;
 use clap::{Args, Parser, Subcommand};
+use library::Library;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{convert::Infallible, net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::sync::watch;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer, trace::TraceLayer};
 
@@ -27,13 +30,13 @@ use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer, trace::
 #[command(about = "Local web remote for a Yamaha Disklavier")]
 struct Cli {
     #[command(flatten)]
-    library: Library,
+    library: LibraryArgs,
     #[command(subcommand)]
     command: Mode,
 }
 
 #[derive(Args)]
-struct Library {
+struct LibraryArgs {
     #[arg(
         long,
         global = true,
@@ -81,7 +84,7 @@ enum Mode {
 
 #[derive(Clone)]
 struct App {
-    catalog: Arc<Catalog>,
+    library: Library,
     player: player::Player,
     auth: auth::Auth,
     shutdown: watch::Receiver<bool>,
@@ -102,7 +105,10 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "disklavier_player=info".into()),
         )
         .init();
-    let Cli { library, command } = Cli::parse();
+    let Cli {
+        library: args,
+        command,
+    } = Cli::parse();
     if matches!(command, Mode::ListPorts) {
         return player::list_ports();
     }
@@ -110,9 +116,9 @@ async fn main() -> Result<()> {
         return auth::set_password(&state::directory());
     }
     let mut catalog =
-        tokio::task::spawn_blocking(move || Catalog::scan(&library.music_root)).await??;
-    if let Some(url) = library.database_url {
-        catalog.overlay_postgres(&url, &library.legacy_root).await?;
+        tokio::task::spawn_blocking(move || Catalog::scan(&args.music_root)).await??;
+    if let Some(url) = args.database_url {
+        catalog.overlay_postgres(&url, &args.legacy_root).await?;
     }
     let Mode::Serve {
         bind,
@@ -143,18 +149,27 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("listen on {bind}"))?;
     let (end, shutdown) = watch::channel(false);
-    let catalog = Arc::new(catalog);
+    let library = Library::new(catalog);
     let player = player::Player::start(
-        catalog.clone(),
+        library.clone(),
         midi_port.as_deref(),
         shutdown.clone(),
         state_dir.join("volume.json"),
         piano_channel - 1,
     )?;
+    let catalog = library.snapshot();
     let mut worker = player.snapshots.clone();
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/library", get(library_summary))
+        .route("/api/library/collections", post(create_collection))
+        .route("/api/library/collections/{id}", delete(delete_collection))
+        .route("/api/library/collections/{id}/rename", post(rename_collection))
+        .route("/api/library/tracks/{id}/move", post(move_track))
+        .route(
+            "/api/library/upload",
+            post(upload).layer(DefaultBodyLimit::max(midi::FILE_LIMIT as usize + 1)),
+        )
         .route("/api/collections", get(collections))
         .route("/api/tracks", get(tracks))
         .route("/api/tracks/{id}", get(track))
@@ -167,12 +182,12 @@ async fn main() -> Result<()> {
         .route("/api/player/events", get(events))
         .route("/api/{*path}", get(api_not_found))
         .fallback_service(ServeDir::new(web_root))
-        .with_state(App { catalog: catalog.clone(), player, auth, shutdown })
+        .with_state(App { library: library.clone(), player, auth, shutdown })
         .layer(DefaultBodyLimit::max(4096))
         .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")))
         .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
         .layer(TraceLayer::new_for_http());
-    tracing::info!(url = %format!("http://{}", listener.local_addr()?), source = catalog.report.source, tracks = catalog.report.playable_tracks, ignored = catalog.report.issues.len(), "Disklavier preview ready");
+    tracing::info!(url = %format!("http://{}", listener.local_addr()?), source = catalog.report.source, tracks = catalog.report.playable_tracks, ignored = catalog.report.issues.len(), editable = library.editable(), "Disklavier preview ready");
     let signal = async move {
         shutdown_signal().await;
         end.send_replace(true);
@@ -210,14 +225,15 @@ async fn api_not_found() -> ApiError {
 }
 
 async fn library_summary(State(app): State<App>) -> Json<Value> {
-    let r = &app.catalog.report;
+    let catalog = app.library.snapshot();
+    let r = &catalog.report;
     Json(
-        json!({ "source": r.source, "track_count": r.playable_tracks, "file_count": r.midi_files, "collection_count": app.catalog.collections.len(), "issue_count": r.issues.len() }),
+        json!({ "source": r.source, "track_count": r.playable_tracks, "file_count": r.midi_files, "collection_count": catalog.collections.len(), "issue_count": r.issues.len(), "editable": app.library.editable() }),
     )
 }
 
 async fn collections(State(app): State<App>) -> Json<Vec<catalog::Collection>> {
-    Json(app.catalog.collections.clone())
+    Json(app.library.snapshot().collections.clone())
 }
 
 #[derive(Default, Deserialize)]
@@ -239,7 +255,8 @@ async fn tracks(
             "Search is limited to 120 characters.",
         ));
     }
-    let (tracks, total) = app.catalog.browse(
+    let catalog = app.library.snapshot();
+    let (tracks, total) = catalog.browse(
         browse.collection.as_deref(),
         query,
         browse.offset.unwrap_or_default(),
@@ -252,7 +269,8 @@ async fn track(
     State(app): State<App>,
     Path(id): Path<String>,
 ) -> Result<Json<catalog::Track>, ApiError> {
-    app.catalog
+    app.library
+        .snapshot()
         .get(&id)
         .cloned()
         .map(Json)
@@ -323,5 +341,156 @@ async fn events(State(app): State<App>, headers: HeaderMap) -> Result<impl IntoR
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))),
+    ))
+}
+
+/// Anything that changes the library needs the same proof as the playback controls.
+fn authorize(app: &App, headers: &HeaderMap) -> Result<(), ApiError> {
+    require_control(headers)?;
+    if !app.auth.unlocked(headers) {
+        return Err(auth::locked());
+    }
+    Ok(())
+}
+
+/// Put before the body in a handler's arguments: the request is refused before its body is read,
+/// so someone who is not signed in cannot make the player buffer a large upload.
+struct Authorized;
+
+impl axum::extract::FromRequestParts<App> for Authorized {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        app: &App,
+    ) -> Result<Self, Self::Rejection> {
+        authorize(app, &parts.headers)?;
+        Ok(Self)
+    }
+}
+
+fn edit_error(err: library::EditError) -> ApiError {
+    use library::EditError::*;
+    match err {
+        ReadOnly => error(
+            StatusCode::CONFLICT,
+            "The library can only be edited when it is read from files.",
+        ),
+        NotWritable => error(
+            StatusCode::FORBIDDEN,
+            "The player isn't allowed to change that part of the music folder. See the SSH update guide to turn on library editing.",
+        ),
+        NotFound(what) => error(
+            StatusCode::NOT_FOUND,
+            format!("That {what} is no longer in the library."),
+        ),
+        Invalid(message) => error(StatusCode::BAD_REQUEST, message),
+        Conflict(message) => error(StatusCode::CONFLICT, message),
+        Disk(err) => {
+            tracing::error!(%err, "library change failed");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save that change. Check free space and permissions on the Pi.",
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectionName {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveTo {
+    collection: String,
+}
+
+#[derive(Deserialize)]
+struct UploadParams {
+    collection: String,
+    name: String,
+}
+
+async fn create_collection(
+    State(app): State<App>,
+    _: Authorized,
+    Json(body): Json<CollectionName>,
+) -> Result<impl IntoResponse, ApiError> {
+    let created = app
+        .library
+        .create_collection(&body.name)
+        .await
+        .map_err(edit_error)?;
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(created),
+    ))
+}
+
+async fn rename_collection(
+    State(app): State<App>,
+    _: Authorized,
+    Path(id): Path<String>,
+    Json(body): Json<CollectionName>,
+) -> Result<impl IntoResponse, ApiError> {
+    let renamed = app
+        .library
+        .rename_collection(&id, &body.name)
+        .await
+        .map_err(edit_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(renamed)))
+}
+
+async fn delete_collection(
+    State(app): State<App>,
+    _: Authorized,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    app.library
+        .delete_collection(&id)
+        .await
+        .map_err(edit_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn move_track(
+    State(app): State<App>,
+    _: Authorized,
+    Path(id): Path<String>,
+    Json(body): Json<MoveTo>,
+) -> Result<impl IntoResponse, ApiError> {
+    let moved = app
+        .library
+        .move_track(&id, &body.collection)
+        .await
+        .map_err(edit_error)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(moved)))
+}
+
+/// One MIDI file per request: the file is the body, its name and collection are in the query.
+async fn upload(
+    State(app): State<App>,
+    _: Authorized,
+    Query(params): Query<UploadParams>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let added = app
+        .library
+        .add_track(&params.collection, &params.name, body.to_vec())
+        .await
+        .map_err(edit_error)?;
+    let (status, label) = if added.duplicate {
+        (StatusCode::OK, "duplicate")
+    } else {
+        (StatusCode::CREATED, "added")
+    };
+    Ok((
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "status": label, "track": added.track })),
     ))
 }

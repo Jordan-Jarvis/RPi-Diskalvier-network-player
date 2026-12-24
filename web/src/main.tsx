@@ -5,12 +5,15 @@ import {
   ArrowRight,
   ChevronRight,
   CircleHelp,
+  FolderInput,
+  FolderPlus,
   House,
   LibraryBig,
   ListMusic,
   ListPlus,
   Music2,
   Pause,
+  Pencil,
   Play,
   Radio,
   Search,
@@ -18,6 +21,7 @@ import {
   Shuffle,
   SkipForward,
   Square,
+  Upload,
   Volume2,
   X,
 } from "lucide-react";
@@ -35,6 +39,7 @@ import type {
   Track,
   Volume,
 } from "./api";
+import { CollectionPanel, MovePanel, UploadPanel } from "./library";
 import { PasswordSettings, VolumeSlider } from "./settings";
 import "./style.css";
 
@@ -47,7 +52,7 @@ type PlayScope = {
   shuffleLabel: string;
 };
 type View = "home" | "search" | "library" | "settings";
-type Panel = "now" | "queue";
+type Panel = "now" | "queue" | "upload" | "new" | "rename" | "move";
 const nav = [
   { id: "home", label: "Home", Icon: House },
   { id: "search", label: "Search", Icon: Search },
@@ -62,12 +67,16 @@ const descriptions = [
   "Classical piano favorites",
 ];
 const number = new Intl.NumberFormat();
+const trackCount = (n: number) =>
+  `${number.format(n)} ${n === 1 ? "track" : "tracks"}`;
 const pageSize = 36;
 
 function App() {
   const [view, setView] = useState<View>("home");
   const [collection, setCollection] = useState<Collection | null>(null);
   const [panel, setPanel] = useState<Panel | null>(null);
+  const [moving, setMoving] = useState<Track | null>(null);
+  const [uploadTo, setUploadTo] = useState<string | undefined>();
   const [collections, setCollections] = useState<Collection[]>([]);
   const [library, setLibrary] = useState<Library | null>(null);
   const [player, setPlayer] = useState<Player | null>(null);
@@ -184,6 +193,31 @@ function App() {
     if (panel && el && !el.open) el.showModal();
     else if (!panel && el?.open) el.close();
   }, [panel]);
+  // Another device changed the library: reload what is on screen shortly after the last change.
+  const libraryVersion = player?.library_version;
+  const seenVersion = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (libraryVersion === undefined) return;
+    const before = seenVersion.current;
+    seenVersion.current = libraryVersion;
+    if (before === undefined || before === libraryVersion) return;
+    const timer = window.setTimeout(() => setRetry((n) => n + 1), 500);
+    return () => window.clearTimeout(timer);
+  }, [libraryVersion]);
+  // After a reload, show the current name and count of the open collection.
+  useEffect(() => {
+    if (!collection || !collections.length) return;
+    const current = collections.find((c) => c.id === collection.id);
+    if (!current) {
+      setCollection(null);
+      setResult(null);
+      setNotice({ text: "That collection was removed.", error: true });
+    } else if (
+      current.name !== collection.name ||
+      current.track_count !== collection.track_count
+    )
+      setCollection(current);
+  }, [collections]);
   useEffect(() => {
     if (!notice) return;
     const timeout = window.setTimeout(
@@ -262,6 +296,8 @@ function App() {
   const outputBlocked = player?.output.available === false;
   const cannotSend = busy || link !== "live";
   const preview = player?.output.mode !== "midi";
+  const editable = !!library?.editable;
+  const folders = collections.filter((c) => c.kind === "folder");
   const preferred = accentNames
     .map((name) =>
       collections.find((c) => c.name === name && c.kind === "folder"),
@@ -289,6 +325,18 @@ function App() {
   }
   function add(t: Track) {
     void send({ action: "enqueue", track_id: t.id }, "Added to Up Next");
+  }
+  function signInToEdit() {
+    navigate("settings");
+    setNotice({ text: "Sign in to change the library.", error: true });
+  }
+  function openPanel(next: "upload" | "new" | "rename" | "move") {
+    if (!auth?.authenticated) return signInToEdit();
+    setPanel(next);
+  }
+  function signedOut() {
+    setAuth((prev) => prev && { ...prev, authenticated: false });
+    signInToEdit();
   }
   const playDisabled = cannotSend || outputBlocked;
   function scopeOf(item: Collection): PlayScope {
@@ -338,7 +386,7 @@ function App() {
       <ul className="tracks">
         {items.map((track, i) => (
           <li
-            className={`track-row${active?.id === track.id && status !== "idle" ? " is-active" : ""}`}
+            className={`track-row${active?.id === track.id && status !== "idle" ? " is-active" : ""}${editable ? " has-move" : ""}`}
             key={track.id}
           >
             <button
@@ -377,6 +425,19 @@ function App() {
             >
               <ListPlus size={19} />
             </button>
+            {editable && (
+              <button
+                className="icon row-move"
+                aria-label={`Move ${track.title} to another collection`}
+                title="Move to another collection"
+                onClick={() => {
+                  setMoving(track);
+                  openPanel("move");
+                }}
+              >
+                <FolderInput size={19} />
+              </button>
+            )}
           </li>
         ))}
       </ul>
@@ -399,7 +460,7 @@ function App() {
                         ? "Saved playlist"
                         : (descriptions[accentNames.indexOf(item.name)] ??
                           "MIDI collection")}{" "}
-                      · {number.format(item.track_count)} tracks
+                      · {trackCount(item.track_count)}
                     </small>
                   </span>
                   <ChevronRight size={17} />
@@ -741,10 +802,48 @@ function App() {
                   <h1>{collection?.name ?? "Your library"}</h1>
                   <p>
                     {collection
-                      ? `${number.format(collection.track_count)} tracks · ${collection.kind === "playlist" ? "Saved playlist" : "MIDI collection"}`
+                      ? `${trackCount(collection.track_count)} · ${collection.kind === "playlist" ? "Saved playlist" : "MIDI collection"}`
                       : "Browse folders and saved playlists."}
                   </p>
                   {collection && playAllButtons(scopeOf(collection))}
+                  {collection && editable && collection.kind === "folder" && (
+                    <div className="collection-tools">
+                      <button
+                        className="text-button"
+                        onClick={() => {
+                          setUploadTo(collection.id);
+                          openPanel("upload");
+                        }}
+                      >
+                        <Upload size={15} /> Add MIDI files
+                      </button>
+                      <button
+                        className="text-button"
+                        onClick={() => openPanel("rename")}
+                      >
+                        <Pencil size={15} /> Rename
+                      </button>
+                    </div>
+                  )}
+                  {!collection && editable && (
+                    <div className="action-row">
+                      <button
+                        className="primary"
+                        onClick={() => {
+                          setUploadTo(undefined);
+                          openPanel("upload");
+                        }}
+                      >
+                        <Upload size={16} /> Upload MIDI
+                      </button>
+                      <button
+                        className="secondary"
+                        onClick={() => openPanel("new")}
+                      >
+                        <FolderPlus size={16} /> New collection
+                      </button>
+                    </div>
+                  )}
                 </div>
                 {collection && <Sleeve name={collection.name} small />}
               </section>
@@ -813,8 +912,23 @@ function App() {
                   <p>
                     {view === "search"
                       ? "Try a different title or search by collection."
-                      : "This collection doesn’t have any playable files."}
+                      : editable && collection?.kind === "folder"
+                        ? "This collection is empty. Add MIDI files from this device to fill it."
+                        : "This collection doesn’t have any playable files."}
                   </p>
+                  {view === "library" &&
+                    editable &&
+                    collection?.kind === "folder" && (
+                      <button
+                        className="primary"
+                        onClick={() => {
+                          setUploadTo(collection.id);
+                          openPanel("upload");
+                        }}
+                      >
+                        <Upload size={16} /> Add MIDI files
+                      </button>
+                    )}
                 </div>
               ) : (
                 <>
@@ -927,10 +1041,17 @@ function App() {
                       <dt>Index notices</dt>
                       <dd>{library?.issue_count ?? "–"}</dd>
                     </div>
+                    <div>
+                      <dt>Editing on this site</dt>
+                      <dd>{editable ? "On" : "Off"}</dd>
+                    </div>
                   </dl>
                   <p>
-                    The index is read-only. Run <code>index --dry-run</code> on
-                    the host for details.
+                    {editable
+                      ? "Upload MIDI files, make collections and move songs from the Library page. Changes are saved on the player."
+                      : library?.source === "postgres"
+                        ? "The library is read from PostgreSQL, so it can’t be edited here."
+                        : "The player can’t write to its music folder, so editing is off. See the SSH update guide to turn it on."}
                   </p>
                 </section>
                 <PasswordSettings auth={auth} onChange={setAuth} />
@@ -1040,21 +1161,95 @@ function App() {
           <header>
             <div>
               <p className="eyebrow">
-                <span /> SHARED PLAYER
+                <span />{" "}
+                {panel === "now" || panel === "queue"
+                  ? "SHARED PLAYER"
+                  : "YOUR LIBRARY"}
               </p>
               <h2 id="drawer-title">
-                {panel === "queue" ? "Up Next" : "Now Playing"}
+                {
+                  {
+                    now: "Now Playing",
+                    queue: "Up Next",
+                    upload: "Add MIDI files",
+                    new: "New collection",
+                    rename: "Rename collection",
+                    move: "Move song",
+                  }[panel ?? "now"]
+                }
               </h2>
             </div>
             <button
               className="icon"
-              aria-label="Close player panel"
+              aria-label={
+                panel === "now" || panel === "queue"
+                  ? "Close player panel"
+                  : "Close panel"
+              }
               onClick={() => setPanel(null)}
             >
               <X size={21} />
             </button>
           </header>
-          {panel === "now" ? (
+          {panel === "upload" ? (
+            <UploadPanel
+              folders={folders}
+              initial={uploadTo}
+              onChanged={() => setRetry((n) => n + 1)}
+              onOpen={(id) => {
+                const found = collections.find((c) => c.id === id);
+                if (!found) return;
+                setPanel(null);
+                openCollection(found);
+              }}
+              onSignedOut={signedOut}
+            />
+          ) : panel === "new" || panel === "rename" ? (
+            <CollectionPanel
+              key={panel}
+              collection={
+                panel === "rename" ? (collection ?? undefined) : undefined
+              }
+              onSaved={(saved, created) => {
+                setPanel(null);
+                setRetry((n) => n + 1);
+                if (created) {
+                  openCollection(saved);
+                  setNotice({
+                    text: `Created ${saved.name}. Add songs with Add MIDI files.`,
+                    error: false,
+                  });
+                } else {
+                  setCollection(saved);
+                  setNotice({
+                    text: `Renamed to ${saved.name}.`,
+                    error: false,
+                  });
+                }
+              }}
+              onDeleted={() => {
+                navigate("library");
+                setRetry((n) => n + 1);
+                setNotice({ text: "Collection deleted.", error: false });
+              }}
+              onSignedOut={signedOut}
+            />
+          ) : panel === "move" && moving ? (
+            <MovePanel
+              key={moving.id}
+              track={moving}
+              folders={folders}
+              onMoved={(track, to) => {
+                setPanel(null);
+                setRetry((n) => n + 1);
+                setNotice({
+                  text: `Moved ${track.title} to ${to.name}.`,
+                  error: false,
+                });
+              }}
+              onSignedOut={signedOut}
+            />
+          ) : panel === "now" ? (
             <>
               <div className="now-cover">
                 {active ? (
@@ -1149,7 +1344,7 @@ function App() {
               )}
             </>
           )}
-          {notice && (
+          {notice && (panel === "now" || panel === "queue") && (
             <div
               className={`drawer-notice ${notice.error ? "error" : ""}`}
               role={notice.error ? "alert" : "status"}
