@@ -1225,9 +1225,97 @@ main {
   }
 }
 
-.auth-form, .auth-actions { display: flex; flex-wrap: wrap; gap: .7rem; }
-.auth-form .key-input { width: 100%; }
-.volume-setting { display: grid; gap: .35rem; margin: 1rem 0; }
-.volume-setting label { display: flex; justify-content: space-between; gap: .65rem; font-size: .9rem; }
-.volume-setting input { width: 100%; accent-color: #dca464; }
-.volume-setting button { justify-self: start; }
+.auth-form,
+.auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+}
+.auth-form .key-input {
+  width: 100%;
+}
+.volume-setting {
+  display: grid;
+  gap: 0.35rem;
+  margin: 1rem 0;
+}
+.volume-setting label {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.65rem;
+  font-size: 0.9rem;
+}
+.volume-setting input {
+  width: 100%;
+  accent-color: #dca464;
+}
+.volume-setting button {
+  justify-self: start;
+}
+
+.card-wrap {
+  position: relative;
+  display: grid;
+  min-width: 0;
+}
+.card-actions {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  gap: 8px;
+}
+.card-action {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  border: 1px solid #ffffff38;
+  background: #1c2017eb;
+  color: #f4f1e6;
+  box-shadow: 0 4px 14px #000a;
+  transition:
+    transform 0.12s,
+    background 0.12s;
+}
+.card-action.card-play {
+  background: #eac18e;
+  border-color: #eac18e;
+  color: #28201a;
+}
+.card-action:not(:disabled):hover {
+  transform: scale(1.07);
+  background: #2d3526;
+}
+.card-action.card-play:not(:disabled):hover {
+  background: #f4d5ae;
+}
+.play-all-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 18px;
+}
+.play-all-actions .primary,
+.play-all-actions .secondary {
+  min-height: 46px;
+  padding: 0 20px;
+  font-size: 14px;
+}
+.result-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.result-bar .result-count,
+.result-bar .play-all-actions {
+  margin: 0;
+}
+.queue-more {
+  padding: 12px 0 4px;
+  text-align: center;
+}

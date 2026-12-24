@@ -21,7 +21,11 @@ export type Library = {
   collection_count: number;
   issue_count: number;
 };
-export type Auth = { configured: boolean; authenticated: boolean; setup_allowed: boolean };
+export type Auth = {
+  configured: boolean;
+  authenticated: boolean;
+  setup_allowed: boolean;
+};
 export type Volume = { acoustic: number; generated: number };
 export type Player = {
   volume: Volume;
@@ -30,6 +34,7 @@ export type Player = {
   duration: number;
   track: Track | null;
   queue: { id: number; track: Track }[];
+  queue_total: number;
   recent: Track[];
   output: {
     mode: "simulation" | "midi";
@@ -42,6 +47,7 @@ export type Page = { tracks: Track[]; total: number };
 export type Command =
   | { action: "play" | "enqueue"; track_id: string }
   | { action: "remove"; entry_id: number }
+  | { action: "play_all"; collection?: string; q?: string; shuffle?: boolean }
   | ({ action: "set_volume" } & Partial<Volume>)
   | { action: "pause" | "resume" | "stop" | "next" | "clear" };
 
@@ -53,24 +59,40 @@ export async function read<T>(url: string, signal?: AbortSignal): Promise<T> {
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 async function post<T>(path: string, data: object): Promise<T> {
   const response = await fetch(path, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-disklavier-control": "1" },
+    headers: {
+      "content-type": "application/json",
+      "x-disklavier-control": "1",
+    },
     body: JSON.stringify(data),
   });
   if (response.status === 204) return undefined as T;
   const body = await response.json().catch(() => null);
   if (!response.ok || !body)
-    throw new ApiError(response.status, body?.error ?? "The player did not accept that request.");
+    throw new ApiError(
+      response.status,
+      body?.error ?? "The player did not accept that request.",
+    );
   return body;
 }
 
-export function control(command: Command) { return post<Player>("/api/player", command); }
-export function authRequest(action: "setup" | "login" | "logout" | "password", data: object) {
+export function control(command: Command) {
+  return post<Player>("/api/player", command);
+}
+export function authRequest(
+  action: "setup" | "login" | "logout" | "password",
+  data: object,
+) {
   return post(`/api/auth/${action}`, data);
 }
 

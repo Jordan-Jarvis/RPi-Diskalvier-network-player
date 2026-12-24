@@ -115,6 +115,38 @@ struct QueueEntry {
     track: Track,
 }
 
+/// Whole collections are queued at once; the library is smaller than this.
+const QUEUE_LIMIT: usize = 5_000;
+/// Browsers receive only the next tracks with every status update, plus the total.
+const QUEUE_VIEW: usize = 100;
+
+/// A queued file that is missing or damaged. It is skipped so a playlist keeps going.
+#[derive(Debug)]
+struct Unreadable;
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("That file could not be read. Check the library and restart the service.")
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+fn shuffle_in_place<T>(items: &mut [T]) -> Result<()> {
+    if items.len() < 2 {
+        return Ok(());
+    }
+    let mut random = vec![0_u8; items.len() * 8];
+    getrandom::fill(&mut random)
+        .map_err(|err| anyhow::anyhow!("OS randomness unavailable: {err}"))?;
+    // Fisher–Yates; with 64 random bits per swap the modulo bias is negligible.
+    for i in (1..items.len()).rev() {
+        let bytes: [u8; 8] = random[i * 8..(i + 1) * 8].try_into().expect("eight bytes");
+        items.swap(i, (u64::from_le_bytes(bytes) % (i as u64 + 1)) as usize);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 struct Volume {
     acoustic: u8,
@@ -153,6 +185,7 @@ pub struct Snapshot {
     status: Phase,
     track: Option<Track>,
     queue: Vec<QueueEntry>,
+    queue_total: usize,
     recent: Vec<Track>,
     position: f64,
     duration: f64,
@@ -177,6 +210,13 @@ pub enum Command {
     Stop,
     Next,
     Clear,
+    /// Replace the queue with a collection or search result, then start it.
+    PlayAll {
+        collection: Option<String>,
+        q: Option<String>,
+        #[serde(default)]
+        shuffle: bool,
+    },
     SetVolume {
         acoustic: Option<u8>,
         generated: Option<u8>,
@@ -287,7 +327,8 @@ impl Worker {
         Snapshot {
             status,
             track: self.selected.clone(),
-            queue: self.queue.iter().cloned().collect(),
+            queue: self.queue.iter().take(QUEUE_VIEW).cloned().collect(),
+            queue_total: self.queue.len(),
             recent: self.recent.iter().cloned().collect(),
             position: self
                 .active
@@ -358,13 +399,43 @@ impl Worker {
         match command {
             Command::Play { track_id } => self.begin(self.track(&track_id)?).await?,
             Command::Enqueue { track_id } => {
-                anyhow::ensure!(self.queue.len() < 100, "Queue is full (100 tracks).");
+                anyhow::ensure!(
+                    self.queue.len() < QUEUE_LIMIT,
+                    "Queue is full ({QUEUE_LIMIT} tracks)."
+                );
                 let track = self.track(&track_id)?;
-                self.queue.push_back(QueueEntry {
-                    id: self.next_entry_id,
-                    track,
-                });
-                self.next_entry_id += 1;
+                let entry = self.entry(track);
+                self.queue.push_back(entry);
+            }
+            Command::PlayAll {
+                collection,
+                q,
+                shuffle,
+            } => {
+                anyhow::ensure!(self.output.status.available, "MIDI output is unavailable.");
+                let query = q.as_deref().map(str::trim).unwrap_or_default();
+                anyhow::ensure!(
+                    query.chars().count() <= 120,
+                    "Search is limited to 120 characters."
+                );
+                if let Some(id) = collection.as_deref() {
+                    anyhow::ensure!(
+                        self.catalog.collections.iter().any(|c| c.id == id),
+                        "That collection is no longer available."
+                    );
+                }
+                // The same order the website lists; nothing changes until the list is valid.
+                let (found, _) = self
+                    .catalog
+                    .browse(collection.as_deref(), query, 0, usize::MAX);
+                let mut tracks: Vec<Track> = found.into_iter().cloned().collect();
+                anyhow::ensure!(!tracks.is_empty(), "There are no tracks to play.");
+                if shuffle {
+                    shuffle_in_place(&mut tracks)?;
+                }
+                tracks.truncate(QUEUE_LIMIT);
+                self.queue = tracks.into_iter().map(|track| self.entry(track)).collect();
+                self.next().await?;
             }
             Command::Remove { entry_id } => {
                 let index = self
@@ -439,6 +510,12 @@ impl Worker {
         Ok(())
     }
 
+    fn entry(&mut self, track: Track) -> QueueEntry {
+        let id = self.next_entry_id;
+        self.next_entry_id += 1;
+        QueueEntry { id, track }
+    }
+
     fn track(&self, id: &str) -> Result<Track> {
         self.catalog
             .get(id)
@@ -468,9 +545,7 @@ impl Worker {
         .await?
         .map_err(|err| {
             tracing::warn!(%err, "unable to read selected track");
-            anyhow::anyhow!(
-                "That file could not be read. Check the library and restart the service."
-            )
+            anyhow::Error::new(Unreadable)
         })?;
         self.recent.retain(|t| t.id != track.id);
         self.recent.push_front(track.clone());
@@ -486,14 +561,28 @@ impl Worker {
     }
 
     async fn next(&mut self) -> Result<()> {
-        if let Some(entry) = self.queue.front().cloned() {
-            self.begin(entry.track).await?;
-            self.queue.pop_front();
-        } else {
+        if self.queue.is_empty() {
             self.active = None;
             self.release()?;
+            return Ok(());
         }
-        Ok(())
+        anyhow::ensure!(self.output.status.available, "MIDI output is unavailable.");
+        while let Some(entry) = self.queue.front().cloned() {
+            match self.begin(entry.track).await {
+                Ok(()) => {
+                    self.queue.pop_front();
+                    return Ok(());
+                }
+                // A missing or damaged file must not stop the rest of a playlist.
+                Err(err) if err.is::<Unreadable>() => {
+                    self.queue.pop_front();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.active = None;
+        self.release()?;
+        bail!("The queued tracks could not be read. Check the library and restart the service.")
     }
 
     async fn dispatch(&mut self) -> Result<()> {
@@ -754,5 +843,271 @@ mod tests {
         );
         shutdown.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    fn library(folders: &[(&str, &[&str])]) -> (tempfile::TempDir, Arc<Catalog>) {
+        let music = tempfile::tempdir().unwrap();
+        // One note: on at the start, off after a quarter note.
+        let notes = [0, 0x90, 60, 90, 0x60, 0x80, 60, 0, 0, 0xff, 0x2f, 0];
+        for (folder, names) in folders {
+            std::fs::create_dir_all(music.path().join(folder)).unwrap();
+            for name in *names {
+                std::fs::write(
+                    music.path().join(folder).join(format!("{name}.mid")),
+                    crate::midi::tests::fixture(&[&notes]),
+                )
+                .unwrap();
+            }
+        }
+        let catalog = Arc::new(Catalog::scan(music.path()).unwrap());
+        (music, catalog)
+    }
+
+    fn worker_for(catalog: &Arc<Catalog>, state: &tempfile::TempDir) -> Worker {
+        Worker::new(
+            catalog.clone(),
+            Output::new(None),
+            state.path().join("volume.json"),
+            0,
+        )
+    }
+
+    fn collection_id(catalog: &Catalog, name: &str) -> String {
+        catalog
+            .collections
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .id
+            .clone()
+    }
+
+    /// Track IDs in the order the website lists a collection.
+    fn listed(catalog: &Catalog, collection: &str) -> Vec<String> {
+        catalog
+            .browse(Some(collection), "", 0, usize::MAX)
+            .0
+            .iter()
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    fn play_all(collection: &str, shuffle: bool) -> Command {
+        Command::PlayAll {
+            collection: Some(collection.into()),
+            q: None,
+            shuffle,
+        }
+    }
+
+    #[tokio::test]
+    async fn play_all_starts_the_first_track_queues_the_rest_and_plays_them_through() {
+        let (_music, catalog) =
+            library(&[("Carols", &["a", "b", "c", "d"]), ("Jazz", &["e", "f"])]);
+        let state = tempfile::tempdir().unwrap();
+        let mut worker = worker_for(&catalog, &state);
+        let carols = collection_id(&catalog, "Carols");
+        let order = listed(&catalog, &carols);
+        assert_eq!(order.len(), 4);
+
+        // An older queue is replaced, not extended.
+        let jazz = collection_id(&catalog, "Jazz");
+        let stale = listed(&catalog, &jazz).remove(0);
+        worker
+            .handle(Command::Enqueue { track_id: stale })
+            .await
+            .unwrap();
+        worker.handle(play_all(&carols, false)).await.unwrap();
+
+        let snapshot = worker.snapshot();
+        assert_eq!(snapshot.status, Phase::Playing);
+        assert_eq!(snapshot.track.as_ref().unwrap().id, order[0]);
+        let queued: Vec<_> = snapshot.queue.iter().map(|e| e.track.id.clone()).collect();
+        assert_eq!(queued, order[1..]);
+        assert_eq!(snapshot.queue_total, 3);
+        let mut entry_ids: Vec<_> = snapshot.queue.iter().map(|e| e.id).collect();
+        entry_ids.dedup();
+        assert_eq!(entry_ids.len(), 3);
+
+        // Every track follows the one before it, then playback goes idle.
+        let mut played = vec![order[0].clone()];
+        for _ in 0..40 {
+            if worker.active.is_none() {
+                break;
+            }
+            worker.dispatch().await.unwrap();
+            let current = worker.selected.as_ref().unwrap().id.clone();
+            if played.last() != Some(&current) {
+                played.push(current);
+            }
+        }
+        assert_eq!(played, order);
+        assert_eq!(worker.snapshot().status, Phase::Idle);
+        assert!(worker.queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn shuffle_plays_each_track_once_in_a_different_order() {
+        let names: Vec<String> = (1..=12).map(|n| format!("song{n:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_music, catalog) = library(&[("Many", &names)]);
+        let state = tempfile::tempdir().unwrap();
+        let mut worker = worker_for(&catalog, &state);
+        let many = collection_id(&catalog, "Many");
+        let listed_order = listed(&catalog, &many);
+        let mut sorted = listed_order.clone();
+        sorted.sort();
+
+        let mut orders = Vec::new();
+        for _ in 0..4 {
+            worker.handle(play_all(&many, true)).await.unwrap();
+            let mut order = vec![worker.selected.as_ref().unwrap().id.clone()];
+            order.extend(worker.queue.iter().map(|e| e.track.id.clone()));
+            let mut check = order.clone();
+            check.sort();
+            assert_eq!(check, sorted, "every track appears exactly once");
+            orders.push(order);
+        }
+        assert!(orders.iter().any(|order| *order != listed_order));
+        assert!(orders.windows(2).any(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    fn shuffle_keeps_every_item_and_handles_tiny_lists() {
+        let mut none: Vec<u8> = Vec::new();
+        shuffle_in_place(&mut none).unwrap();
+        let mut one = vec![7];
+        shuffle_in_place(&mut one).unwrap();
+        assert_eq!(one, [7]);
+        let mut many: Vec<u32> = (0..500).collect();
+        shuffle_in_place(&mut many).unwrap();
+        assert_ne!(many, (0..500).collect::<Vec<_>>());
+        many.sort();
+        assert_eq!(many, (0..500).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn search_results_can_be_played_and_bad_requests_keep_the_queue() {
+        let (_music, catalog) = library(&[("Carols", &["a", "b"]), ("Jazz", &["e", "f", "g"])]);
+        let state = tempfile::tempdir().unwrap();
+        let mut worker = worker_for(&catalog, &state);
+        worker
+            .handle(Command::PlayAll {
+                collection: None,
+                q: Some("  jazz ".into()),
+                shuffle: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(worker.snapshot().queue_total, 2);
+        assert_eq!(worker.selected.as_ref().unwrap().collection, "Jazz");
+
+        let before: Vec<_> = worker.queue.iter().map(|e| e.id).collect();
+        for command in [
+            Command::PlayAll {
+                collection: Some("folder-missing".into()),
+                q: None,
+                shuffle: false,
+            },
+            Command::PlayAll {
+                collection: None,
+                q: Some("no such piece anywhere".into()),
+                shuffle: true,
+            },
+            Command::PlayAll {
+                collection: None,
+                q: Some("x".repeat(121)),
+                shuffle: false,
+            },
+        ] {
+            assert!(worker.handle(command).await.is_err());
+        }
+        assert_eq!(
+            worker.queue.iter().map(|e| e.id).collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(worker.snapshot().status, Phase::Playing);
+
+        // No query and no collection means the whole library.
+        worker
+            .handle(Command::PlayAll {
+                collection: None,
+                q: None,
+                shuffle: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(worker.snapshot().queue_total, 4);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_file_is_skipped_at_the_start_and_in_the_middle_of_a_playlist() {
+        let (music, catalog) = library(&[("Carols", &["a", "b", "c", "d"])]);
+        let state = tempfile::tempdir().unwrap();
+        let mut worker = worker_for(&catalog, &state);
+        let carols = collection_id(&catalog, "Carols");
+        let order = listed(&catalog, &carols);
+        let damage = |id: &str| {
+            let track = catalog.get(id).unwrap();
+            std::fs::write(music.path().join(&track.path), b"not midi").unwrap();
+        };
+        damage(&order[0]);
+        damage(&order[2]);
+
+        worker.handle(play_all(&carols, false)).await.unwrap();
+        assert_eq!(worker.selected.as_ref().unwrap().id, order[1]);
+        // The damaged third track is still queued; it is passed over when it comes up.
+        assert_eq!(worker.snapshot().queue_total, 2);
+
+        // When the second track ends, the damaged third is passed over for the fourth.
+        let mut reached_last = false;
+        for _ in 0..10 {
+            worker.dispatch().await.unwrap();
+            if worker.selected.as_ref().unwrap().id == order[3] {
+                reached_last = true;
+                break;
+            }
+        }
+        assert!(reached_last);
+        assert!(worker.queue.is_empty());
+        assert_eq!(worker.snapshot().status, Phase::Playing);
+
+        // If nothing left can be read, playback stops with a message.
+        damage(&order[3]);
+        worker
+            .handle(Command::Enqueue {
+                track_id: order[3].clone(),
+            })
+            .await
+            .unwrap();
+        let err = worker.handle(Command::Next).await.unwrap_err();
+        assert!(err.to_string().contains("could not be read"));
+        assert_eq!(worker.snapshot().status, Phase::Idle);
+        assert!(worker.queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_queues_are_counted_but_only_the_next_tracks_are_published() {
+        let (_music, catalog) = library(&[("Carols", &["a"])]);
+        let state = tempfile::tempdir().unwrap();
+        let mut worker = worker_for(&catalog, &state);
+        let track = catalog.tracks[0].clone();
+        worker.queue = (0..QUEUE_LIMIT as u64)
+            .map(|id| QueueEntry {
+                id,
+                track: track.clone(),
+            })
+            .collect();
+        let snapshot = worker.snapshot();
+        assert_eq!(snapshot.queue.len(), QUEUE_VIEW);
+        assert_eq!(snapshot.queue_total, QUEUE_LIMIT);
+        assert_eq!(snapshot.queue[0].id, 0);
+        let err = worker
+            .handle(Command::Enqueue {
+                track_id: track.id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Queue is full"));
     }
 }

@@ -9,7 +9,7 @@ The new player keeps the MIDI library untouched and can read the existing Postgr
 cargo run --locked --manifest-path backend/Cargo.toml -- serve
 ```
 
-Open **http://127.0.0.1:8079/**. Browse and search without signing in. In **Settings → Playback access**, create a local player password to enable play/pause, queue, and volume. This mode sends no MIDI and produces no audio. Multiple tabs share the same player. Ctrl+C stops the server.
+Open **http://127.0.0.1:8079/**. Browse and search without signing in. In **Settings → Playback access**, create a local player password to enable play/pause, queue, and volume. Every collection card, collection page and search result also has **Play all** and **Shuffle**, which fill Up Next with the whole list in one step. This mode sends no MIDI and produces no audio. Multiple tabs share the same player. Ctrl+C stops the server.
 
 ```sh
 cargo run --locked --manifest-path backend/Cargo.toml -- index --dry-run

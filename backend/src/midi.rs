@@ -90,7 +90,7 @@ fn as_duration(nanoseconds: u128) -> Result<Duration> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub fn fixture(tracks: &[&[u8]]) -> Vec<u8> {

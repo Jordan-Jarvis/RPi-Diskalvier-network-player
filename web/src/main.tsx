@@ -15,6 +15,7 @@ import {
   Radio,
   Search,
   Settings2,
+  Shuffle,
   SkipForward,
   Square,
   Volume2,
@@ -24,10 +25,27 @@ import "@fontsource-variable/dm-sans";
 import "@fontsource-variable/playfair-display";
 import { Emblem, HeroArt, Sleeve } from "./art";
 import { ApiError, control, duration, read } from "./api";
-import type { Auth, Collection, Command, Library, Page, Player, Track, Volume } from "./api";
+import type {
+  Auth,
+  Collection,
+  Command,
+  Library,
+  Page,
+  Player,
+  Track,
+  Volume,
+} from "./api";
 import { PasswordSettings, VolumeSlider } from "./settings";
 import "./style.css";
 
+type PlayScope = {
+  collection?: Collection;
+  q?: string;
+  count: number;
+  name: string;
+  playLabel: string;
+  shuffleLabel: string;
+};
 type View = "home" | "search" | "library" | "settings";
 type Panel = "now" | "queue";
 const nav = [
@@ -70,11 +88,17 @@ function App() {
   const [auth, setAuth] = useState<Auth | null>(null);
   useEffect(() => {
     // Never reuse a credential from the legacy client.
-    try { sessionStorage.removeItem("disklavier-key"); } catch { /* storage disabled */ }
+    try {
+      sessionStorage.removeItem("disklavier-key");
+    } catch {
+      /* storage disabled */
+    }
   }, []);
   useEffect(() => {
     const abort = new AbortController();
-    read<Auth>("/api/auth/status", abort.signal).then(setAuth).catch(() => {});
+    read<Auth>("/api/auth/status", abort.signal)
+      .then(setAuth)
+      .catch(() => {});
     return () => abort.abort();
   }, [retry, view, link]);
   const modal = useRef<HTMLDialogElement>(null);
@@ -233,6 +257,8 @@ function App() {
   const status = player?.status ?? "idle";
   const playing = status === "playing";
   const queued = player?.queue ?? [];
+  // The player sends only the next tracks plus the real total.
+  const queueCount = player?.queue_total ?? queued.length;
   const outputBlocked = player?.output.available === false;
   const cannotSend = busy || link !== "live";
   const preview = player?.output.mode !== "midi";
@@ -257,12 +283,55 @@ function App() {
 
   function toggle() {
     if (playing) void send({ action: "pause" });
-    else if (active || queued.length) void send({ action: "resume" });
+    else if (active || queueCount) void send({ action: "resume" });
     else if (picks[0]) void send({ action: "play", track_id: picks[0].id });
     else navigate("library");
   }
   function add(t: Track) {
     void send({ action: "enqueue", track_id: t.id }, "Added to Up Next");
+  }
+  const playDisabled = cannotSend || outputBlocked;
+  function scopeOf(item: Collection): PlayScope {
+    return {
+      collection: item,
+      count: item.track_count,
+      name: item.name,
+      playLabel: `Play all ${item.name}`,
+      shuffleLabel: `Shuffle ${item.name}`,
+    };
+  }
+  function playAll(scope: PlayScope, shuffle: boolean) {
+    void send(
+      {
+        action: "play_all",
+        ...(scope.collection ? { collection: scope.collection.id } : {}),
+        ...(scope.q ? { q: scope.q } : {}),
+        shuffle,
+      },
+      `${shuffle ? "Shuffling" : "Playing"} ${scope.name} · ${number.format(scope.count)} ${scope.count === 1 ? "track" : "tracks"}`,
+    );
+  }
+  function playAllButtons(scope: PlayScope) {
+    return (
+      <div className="play-all-actions">
+        <button
+          className="primary"
+          aria-label={scope.playLabel}
+          disabled={playDisabled || !scope.count}
+          onClick={() => playAll(scope, false)}
+        >
+          <Play size={16} fill="currentColor" /> Play all
+        </button>
+        <button
+          className="secondary"
+          aria-label={scope.shuffleLabel}
+          disabled={playDisabled || !scope.count}
+          onClick={() => playAll(scope, true)}
+        >
+          <Shuffle size={16} /> Shuffle
+        </button>
+      </div>
+    );
   }
   function tracks(items: Track[]) {
     return (
@@ -316,28 +385,49 @@ function App() {
   function cards(items: Collection[]) {
     return (
       <div className="card-grid">
-        {items.map((item) => (
-          <button
-            className="card"
-            key={item.id}
-            onClick={() => openCollection(item)}
-          >
-            <Sleeve name={item.name} />
-            <span className="card-label">
-              <span>
-                <strong>{item.name}</strong>
-                <small>
-                  {item.kind === "playlist"
-                    ? "Saved playlist"
-                    : (descriptions[accentNames.indexOf(item.name)] ??
-                      "MIDI collection")}{" "}
-                  · {number.format(item.track_count)} tracks
-                </small>
-              </span>
-              <ChevronRight size={17} />
-            </span>
-          </button>
-        ))}
+        {items.map((item) => {
+          const scope = scopeOf(item);
+          return (
+            <div className="card-wrap" key={item.id}>
+              <button className="card" onClick={() => openCollection(item)}>
+                <Sleeve name={item.name} />
+                <span className="card-label">
+                  <span>
+                    <strong>{item.name}</strong>
+                    <small>
+                      {item.kind === "playlist"
+                        ? "Saved playlist"
+                        : (descriptions[accentNames.indexOf(item.name)] ??
+                          "MIDI collection")}{" "}
+                      · {number.format(item.track_count)} tracks
+                    </small>
+                  </span>
+                  <ChevronRight size={17} />
+                </span>
+              </button>
+              <div className="card-actions">
+                <button
+                  className="card-action"
+                  aria-label={scope.shuffleLabel}
+                  title="Shuffle"
+                  disabled={playDisabled || !item.track_count}
+                  onClick={() => playAll(scope, true)}
+                >
+                  <Shuffle size={18} />
+                </button>
+                <button
+                  className="card-action card-play"
+                  aria-label={scope.playLabel}
+                  title="Play all"
+                  disabled={playDisabled || !item.track_count}
+                  onClick={() => playAll(scope, false)}
+                >
+                  <Play size={18} fill="currentColor" />
+                </button>
+              </div>
+            </div>
+          );
+        })}
       </div>
     );
   }
@@ -385,7 +475,7 @@ function App() {
           className="icon next"
           aria-label="Play next queued track"
           title="Next in queue"
-          disabled={cannotSend || outputBlocked || !queued.length}
+          disabled={cannotSend || outputBlocked || !queueCount}
           onClick={() => void send({ action: "next" })}
         >
           <SkipForward size={19} />
@@ -438,8 +528,10 @@ function App() {
           <button onClick={() => setPanel("queue")}>
             <ListMusic size={19} />
             Up Next{" "}
-            {queued.length > 0 && (
-              <span className="side-count">{queued.length}</span>
+            {queueCount > 0 && (
+              <span className="side-count">
+                {queueCount > 99 ? "99+" : queueCount}
+              </span>
             )}
           </button>
           <button
@@ -652,6 +744,7 @@ function App() {
                       ? `${number.format(collection.track_count)} tracks · ${collection.kind === "playlist" ? "Saved playlist" : "MIDI collection"}`
                       : "Browse folders and saved playlists."}
                   </p>
+                  {collection && playAllButtons(scopeOf(collection))}
                 </div>
                 {collection && <Sleeve name={collection.name} small />}
               </section>
@@ -725,10 +818,29 @@ function App() {
                 </div>
               ) : (
                 <>
-                  <p className="result-count">
-                    {number.format(result.total)}{" "}
-                    {result.total === 1 ? "track" : "tracks"}
-                  </p>
+                  <div className="result-bar">
+                    <p className="result-count">
+                      {number.format(result.total)}{" "}
+                      {result.total === 1 ? "track" : "tracks"}
+                    </p>
+                    {view === "search" &&
+                      playAllButtons(
+                        query.trim()
+                          ? {
+                              q: query.trim(),
+                              count: result.total,
+                              name: `“${query.trim()}” results`,
+                              playLabel: `Play all results for “${query.trim()}”`,
+                              shuffleLabel: `Shuffle results for “${query.trim()}”`,
+                            }
+                          : {
+                              count: result.total,
+                              name: "the whole library",
+                              playLabel: "Play all tracks in the library",
+                              shuffleLabel: "Shuffle all tracks in the library",
+                            },
+                      )}
+                  </div>
                   {tracks(result.tracks)}
                   {result.total > pageSize && (
                     <div className="pager">
@@ -825,12 +937,28 @@ function App() {
                 <section className="setting">
                   <Volume2 size={22} />
                   <h2>Volume</h2>
-                  {player && (["acoustic", "generated"] as const).map((kind: keyof Volume) => (
-                    <VolumeSlider key={kind} kind={kind} value={player.volume[kind]}
-                      disabled={cannotSend || !auth?.authenticated}
-                      onApply={(value) => send({ action: "set_volume", [kind]: value }, "Volume saved.")} />
-                  ))}
-                  <p>Acoustic volume affects new strikes. Generated sounds controls MIDI accompaniment on the other channels. The exact response depends on the piano’s routing.</p>
+                  {player &&
+                    (["acoustic", "generated"] as const).map(
+                      (kind: keyof Volume) => (
+                        <VolumeSlider
+                          key={kind}
+                          kind={kind}
+                          value={player.volume[kind]}
+                          disabled={cannotSend || !auth?.authenticated}
+                          onApply={(value) =>
+                            send(
+                              { action: "set_volume", [kind]: value },
+                              "Volume saved.",
+                            )
+                          }
+                        />
+                      ),
+                    )}
+                  <p>
+                    Acoustic volume affects new strikes. Generated sounds
+                    controls MIDI accompaniment on the other channels. The exact
+                    response depends on the piano’s routing.
+                  </p>
                   {!auth?.authenticated && <p>Sign in to change volume.</p>}
                 </section>
                 <section className="setting">
@@ -881,7 +1009,9 @@ function App() {
           onClick={() => setPanel("queue")}
         >
           <ListMusic size={22} />
-          {queued.length > 0 && <span>{queued.length}</span>}
+          {queueCount > 0 && (
+            <span>{queueCount > 99 ? "99+" : queueCount}</span>
+          )}
         </button>
       </footer>
       <nav className="mobile-nav" aria-label="Mobile navigation">
@@ -940,12 +1070,17 @@ function App() {
               </p>
               {progress()}
               {transport()}
-              <button className="secondary drawer-queue" onClick={() => navigate("settings")}><Volume2 size={19} /> Volume settings</button>
+              <button
+                className="secondary drawer-queue"
+                onClick={() => navigate("settings")}
+              >
+                <Volume2 size={19} /> Volume settings
+              </button>
               <button
                 className="secondary drawer-queue"
                 onClick={() => setPanel("queue")}
               >
-                <ListMusic size={19} /> Up Next ({queued.length})
+                <ListMusic size={19} /> Up Next ({number.format(queueCount)})
               </button>
             </>
           ) : (
@@ -954,12 +1089,12 @@ function App() {
                 <small>NOW PLAYING</small>
                 <strong>{active?.title ?? "Nothing playing"}</strong>
               </div>
-              {queued.length > 0 ? (
+              {queueCount > 0 ? (
                 <>
                   <div className="queue-heading">
                     <span>
-                      {queued.length} {queued.length === 1 ? "track" : "tracks"}{" "}
-                      in queue
+                      {number.format(queueCount)}{" "}
+                      {queueCount === 1 ? "track" : "tracks"} in queue
                     </span>
                     <button
                       className="text-button"
@@ -992,6 +1127,12 @@ function App() {
                       </li>
                     ))}
                   </ul>
+                  {queueCount > queued.length && (
+                    <p className="queue-more muted">
+                      and {number.format(queueCount - queued.length)} more after
+                      these
+                    </p>
+                  )}
                 </>
               ) : (
                 <div className="empty">

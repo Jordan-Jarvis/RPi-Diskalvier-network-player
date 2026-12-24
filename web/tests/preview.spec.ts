@@ -1,11 +1,18 @@
-import { expect, test, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type APIRequestContext,
+  type Page,
+} from "@playwright/test";
 
 const headers = { "x-disklavier-control": "1" };
 
 const password = "local test piano password";
 
 async function signIn(page: Page) {
-  const settings = page.getByRole("navigation", { name: "Session" }).getByRole("button", { name: "Settings" });
+  const settings = page
+    .getByRole("navigation", { name: "Session" })
+    .getByRole("button", { name: "Settings" });
   await settings.click();
   await page.getByLabel("Player password").fill(password);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -13,14 +20,32 @@ async function signIn(page: Page) {
 }
 
 test.beforeAll(async ({ request }) => {
-  expect((await request.post("/api/player", { headers, data: { action: "stop" } })).status()).toBe(401);
-  expect((await request.post("/api/auth/setup", { headers: { ...headers, host: "piano.invalid" }, data: { password } })).status()).toBe(403);
-  const setup = await request.post("/api/auth/setup", { headers, data: { password } });
+  expect(
+    (
+      await request.post("/api/player", { headers, data: { action: "stop" } })
+    ).status(),
+  ).toBe(401);
+  expect(
+    (
+      await request.post("/api/auth/setup", {
+        headers: { ...headers, host: "piano.invalid" },
+        data: { password },
+      })
+    ).status(),
+  ).toBe(403);
+  const setup = await request.post("/api/auth/setup", {
+    headers,
+    data: { password },
+  });
   expect([200, 409]).toContain(setup.status());
 });
 
 test.beforeEach(async ({ request }) => {
-  expect((await request.post("/api/auth/login", { headers, data: { password } })).ok()).toBeTruthy();
+  expect(
+    (
+      await request.post("/api/auth/login", { headers, data: { password } })
+    ).ok(),
+  ).toBeTruthy();
   for (const action of ["stop", "clear"]) {
     const response = await request.post("/api/player", {
       headers,
@@ -36,7 +61,10 @@ test("browses the real library and syncs play, next, pause, resume and stop acro
 }) => {
   await page.goto("/");
   await signIn(page);
-  await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Home" }).click();
+  await page
+    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("button", { name: "Home" })
+    .click();
   const second = await browser.newContext({
     baseURL: test.info().project.use.baseURL,
   });
@@ -106,7 +134,10 @@ test("works at phone width with no third-party requests", async ({ page }) => {
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
   await signIn(page);
-  await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: "Home" }).click();
+  await page
+    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("button", { name: "Home" })
+    .click();
   await page.setViewportSize({ width: 390, height: 844 });
   const navigation = page.getByRole("navigation", {
     name: "Mobile navigation",
@@ -185,30 +216,308 @@ test("a stale queue entry cannot remove a different copy of the same track", asy
   expect(state.queue[0].id).not.toBe(remove.entry_id);
 });
 
+type Listed = { id: string; name: string; track_count: number };
+type QueueState = {
+  status: string;
+  track: { id: string } | null;
+  queue: { track: { id: string } }[];
+  queue_total: number;
+};
 
-test("syncs independent sliders and revokes other sessions on password change", async ({ page, request }) => {
+const playerState = async (request: APIRequestContext) =>
+  (await (await request.get("/api/player")).json()) as QueueState;
+const queuedIds = (state: QueueState) => state.queue.map((e) => e.track.id);
+
+// A collection small enough that Up Next can list all of it, with its tracks in page order.
+async function collectionToPlay(request: APIRequestContext) {
+  const all = (await (
+    await request.get("/api/collections")
+  ).json()) as Listed[];
+  const target =
+    all.find((c) => c.name === "Christmas" && c.track_count <= 100) ??
+    all.find((c) => c.track_count >= 10 && c.track_count <= 100);
+  expect(target).toBeTruthy();
+  const ids: string[] = [];
+  for (let offset = 0; offset < target!.track_count; offset += 100) {
+    const url = `/api/tracks?collection=${encodeURIComponent(target!.id)}&limit=100&offset=${offset}`;
+    const batch = await (await request.get(url)).json();
+    ids.push(...batch.tracks.map((t: { id: string }) => t.id));
+  }
+  expect(ids).toHaveLength(target!.track_count);
+  return { target: target!, ids, all };
+}
+
+async function openLibrary(page: Page) {
+  await page.goto("/");
+  await signIn(page);
+  await page
+    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("button", { name: "Library" })
+    .click();
+}
+
+test("Play all queues a whole collection in order and Shuffle mixes it, from the collection page", async ({
+  page,
+  request,
+}) => {
+  const { target, ids } = await collectionToPlay(request);
+  await openLibrary(page);
+  await page
+    .getByRole("button", { name: new RegExp(`^${target.name}`) })
+    .click();
+  await expect(page.getByRole("heading", { name: target.name })).toBeVisible();
+
+  await page
+    .getByRole("button", { name: `Play all ${target.name}`, exact: true })
+    .click();
+  await expect(
+    page
+      .locator(".toast")
+      .getByText(`Playing ${target.name} · ${ids.length} tracks`),
+  ).toBeVisible();
+  let state = await playerState(request);
+  expect(state.status).toBe("playing");
+  expect(state.track?.id).toBe(ids[0]);
+  expect(queuedIds(state)).toEqual(ids.slice(1));
+  expect(state.queue_total).toBe(ids.length - 1);
+  await expect(
+    page.getByRole("button", { name: "Open Up Next" }),
+  ).toContainText(String(ids.length - 1));
+
+  const inOrder = queuedIds(state).join();
+  await page
+    .getByRole("button", { name: `Shuffle ${target.name}`, exact: true })
+    .click();
+  await expect
+    .poll(async () => queuedIds(await playerState(request)).join())
+    .not.toBe(inOrder);
+  state = await playerState(request);
+  const mixed = [state.track!.id, ...queuedIds(state)];
+  expect([...mixed].sort()).toEqual([...ids].sort());
+  expect(mixed).not.toEqual(ids);
+  expect(state.status).toBe("playing");
+
+  // The queue is shown in the drawer, and Clear empties it.
+  await page.getByRole("button", { name: "Open Up Next" }).click();
+  const queue = page.getByRole("dialog", { name: "Up Next" });
+  await expect(
+    queue.getByText(`${ids.length - 1} tracks in queue`),
+  ).toBeVisible();
+  await queue.getByRole("button", { name: "Clear queue" }).click();
+  await expect(queue.getByText("Your queue is empty")).toBeVisible();
+});
+
+test("every collection card has Play all and Shuffle", async ({
+  page,
+  request,
+}) => {
+  const { target, ids, all } = await collectionToPlay(request);
+  await openLibrary(page);
+  await expect(page.getByRole("button", { name: /^Play all / })).toHaveCount(
+    all.length,
+  );
+  await expect(page.getByRole("button", { name: /^Shuffle / })).toHaveCount(
+    all.length,
+  );
+
+  await page
+    .getByRole("button", { name: `Play all ${target.name}`, exact: true })
+    .click();
+  await expect
+    .poll(async () => (await playerState(request)).track?.id)
+    .toBe(ids[0]);
+  expect((await playerState(request)).queue_total).toBe(ids.length - 1);
+
+  await page
+    .getByRole("button", { name: `Shuffle ${target.name}`, exact: true })
+    .click();
+  await expect
+    .poll(async () => queuedIds(await playerState(request)).join())
+    .not.toBe(ids.slice(1).join());
+  const state = await playerState(request);
+  expect([state.track!.id, ...queuedIds(state)].sort()).toEqual(
+    [...ids].sort(),
+  );
+
+  // The Home page cards offer the same buttons.
+  await page
+    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("button", { name: "Home" })
+    .click();
+  await expect(
+    page.getByRole("button", { name: /^Play all / }).first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /^Shuffle / }).first(),
+  ).toBeVisible();
+});
+
+test("search results can be played all at once or shuffled", async ({
+  page,
+  request,
+}) => {
+  const search = "/api/tracks?q=bach%20prelude&limit=1";
+  const found = await (await request.get(search)).json();
+  expect(found.total).toBeGreaterThan(2);
+  await page.goto("/");
+  await signIn(page);
+  await page
+    .getByRole("navigation", { name: "Main navigation" })
+    .getByRole("button", { name: "Search" })
+    .click();
+  await page.getByRole("searchbox").fill("bach prelude");
+  await page
+    .getByRole("button", {
+      name: "Play all results for “bach prelude”",
+      exact: true,
+    })
+    .click();
+  await expect
+    .poll(async () => (await playerState(request)).queue_total)
+    .toBe(found.total - 1);
+  expect((await playerState(request)).track?.id).toBe(found.tracks[0].id);
+
+  const before = queuedIds(await playerState(request)).join();
+  await page
+    .getByRole("button", {
+      name: "Shuffle results for “bach prelude”",
+      exact: true,
+    })
+    .click();
+  await expect
+    .poll(async () => queuedIds(await playerState(request)).join())
+    .not.toBe(before);
+  expect((await playerState(request)).queue_total).toBe(found.total - 1);
+
+  // With nothing typed, Shuffle covers the whole library.
+  await page.getByRole("searchbox").fill("");
+  await page
+    .getByRole("button", {
+      name: "Shuffle all tracks in the library",
+      exact: true,
+    })
+    .click();
+  const library = await (await request.get("/api/library")).json();
+  await expect
+    .poll(async () => (await playerState(request)).queue_total)
+    .toBe(library.track_count - 1);
+});
+
+test("collection buttons fit a phone screen", async ({ page, request }) => {
+  const { target } = await collectionToPlay(request);
+  await page.goto("/");
+  await signIn(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const navigation = page.getByRole("navigation", {
+    name: "Mobile navigation",
+  });
+  await navigation.getByRole("button", { name: "Library" }).click();
+
+  const cardPlay = page.getByRole("button", {
+    name: `Play all ${target.name}`,
+    exact: true,
+  });
+  await cardPlay.scrollIntoViewIfNeeded();
+  const small = (await cardPlay.boundingBox())!;
+  expect(small.width).toBeGreaterThanOrEqual(40);
+  expect(small.x + small.width).toBeLessThanOrEqual(390);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    390,
+  );
+
+  await page
+    .getByRole("button", { name: new RegExp(`^${target.name}`) })
+    .click();
+  for (const name of [`Play all ${target.name}`, `Shuffle ${target.name}`]) {
+    const button = page.getByRole("button", { name, exact: true });
+    await expect(button).toBeVisible();
+    const box = (await button.boundingBox())!;
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(390);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    390,
+  );
+});
+
+test("play_all needs a login and rejects unknown collections and long searches", async ({
+  request,
+  playwright,
+}) => {
+  const missing = await request.post("/api/player", {
+    headers,
+    data: { action: "play_all", collection: "folder-nope", shuffle: true },
+  });
+  expect(missing.status()).toBe(409);
+  expect((await missing.json()).error).toMatch(/no longer available/);
+  const long = await request.post("/api/player", {
+    headers,
+    data: { action: "play_all", q: "x".repeat(121) },
+  });
+  expect(long.status()).toBe(409);
+  const anonymous = await playwright.request.newContext({
+    baseURL: test.info().project.use.baseURL,
+  });
+  try {
+    const refused = await anonymous.post("/api/player", {
+      headers,
+      data: { action: "play_all", shuffle: true },
+    });
+    expect(refused.status()).toBe(401);
+  } finally {
+    await anonymous.dispose();
+  }
+  expect((await playerState(request)).queue_total).toBe(0);
+});
+
+test("syncs independent sliders and revokes other sessions on password change", async ({
+  page,
+  request,
+}) => {
   await page.goto("/");
   await signIn(page);
   const acoustic = page.getByRole("slider", { name: /Acoustic piano/ });
   const generated = page.getByRole("slider", { name: /Generated sounds/ });
   await acoustic.focus();
   await acoustic.press("Home");
-  await page.getByRole("button", { name: "Apply acoustic piano volume" }).click();
-  await expect.poll(async () => (await (await request.get("/api/player")).json()).volume.acoustic).toBe(25);
+  await page
+    .getByRole("button", { name: "Apply acoustic piano volume" })
+    .click();
+  await expect
+    .poll(
+      async () =>
+        (await (await request.get("/api/player")).json()).volume.acoustic,
+    )
+    .toBe(25);
   await expect(acoustic).toHaveValue("25");
   await expect(generated).toHaveValue("100");
   await expect(generated).toBeEnabled();
   await generated.focus();
   await generated.press("Home");
-  await page.getByRole("button", { name: "Apply generated sounds volume" }).click();
-  await expect.poll(async () => (await (await request.get("/api/player")).json()).volume).toEqual({ acoustic: 25, generated: 0 });
+  await page
+    .getByRole("button", { name: "Apply generated sounds volume" })
+    .click();
+  await expect
+    .poll(async () => (await (await request.get("/api/player")).json()).volume)
+    .toEqual({ acoustic: 25, generated: 0 });
   await page.getByRole("button", { name: "Change password" }).click();
   await page.getByLabel("Current password").fill(password);
-  await page.getByLabel("New player password").fill("different local test password");
-  await page.getByLabel("Confirm password").fill("different local test password");
-  await page.getByRole("button", { name: "Change password", exact: true }).click();
+  await page
+    .getByLabel("New player password")
+    .fill("different local test password");
+  await page
+    .getByLabel("Confirm password")
+    .fill("different local test password");
+  await page
+    .getByRole("button", { name: "Change password", exact: true })
+    .click();
   await expect(page.getByText(/other browsers were signed out/)).toBeVisible();
-  expect((await request.post("/api/player", { headers, data: { action: "stop" } })).status()).toBe(401);
+  expect(
+    (
+      await request.post("/api/player", { headers, data: { action: "stop" } })
+    ).status(),
+  ).toBe(401);
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(acoustic).toBeDisabled();
 });
