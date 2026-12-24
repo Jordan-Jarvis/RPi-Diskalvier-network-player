@@ -2,3 +2,15 @@ database/*
 database
 /database
 ./database
+
+# Rust rewrite and preview build artifacts
+/backend/target/
+/backend/.local/
+/web/node_modules/
+/web/dist/
+/web/playwright-report/
+/web/test-results/
+# Local environment and deployment secrets (keep *.example templates tracked)
+.env
+.env.*
+/deploy/player.env

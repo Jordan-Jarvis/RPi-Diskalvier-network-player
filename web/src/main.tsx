@@ -1,0 +1,1051 @@
+import { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronRight,
+  CircleHelp,
+  House,
+  LibraryBig,
+  ListMusic,
+  ListPlus,
+  Music2,
+  Pause,
+  Play,
+  Radio,
+  Search,
+  Settings2,
+  SkipForward,
+  Square,
+  X,
+} from "lucide-react";
+import "@fontsource-variable/dm-sans";
+import "@fontsource-variable/playfair-display";
+import { Emblem, HeroArt, Sleeve } from "./art";
+import { control, duration, read } from "./api";
+import type { Collection, Command, Library, Page, Player, Track } from "./api";
+import "./style.css";
+
+type View = "home" | "search" | "library" | "settings";
+type Panel = "now" | "queue";
+const nav = [
+  { id: "home", label: "Home", Icon: House },
+  { id: "search", label: "Search", Icon: Search },
+  { id: "library", label: "Library", Icon: LibraryBig },
+  { id: "settings", label: "Settings", Icon: Settings2 },
+] as const;
+const accentNames = ["Chopin", "Bach", "Disklavier Jazz I", "Classical I"];
+const descriptions = [
+  "Romantic piano works",
+  "Baroque keyboard works",
+  "Jazz performances",
+  "Classical piano favorites",
+];
+const number = new Intl.NumberFormat();
+const pageSize = 36;
+
+function App() {
+  const [view, setView] = useState<View>("home");
+  const [collection, setCollection] = useState<Collection | null>(null);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [collections, setCollections] = useState<Collection[]>([]);
+  const [library, setLibrary] = useState<Library | null>(null);
+  const [player, setPlayer] = useState<Player | null>(null);
+  const [link, setLink] = useState<"connecting" | "live" | "offline">(
+    "connecting",
+  );
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const [result, setResult] = useState<Page | null>(null);
+  const [nocturnes, setNocturnes] = useState<Track[]>([]);
+  const [loadError, setLoadError] = useState("");
+  const [trackError, setTrackError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(
+    null,
+  );
+  const [busy, setBusy] = useState(false);
+  const [key, setKey] = useState(
+    () => sessionStorage.getItem("disklavier-key") ?? "",
+  );
+  const [keyInput, setKeyInput] = useState(key);
+  const modal = useRef<HTMLDialogElement>(null);
+  const commandLock = useRef(false);
+  const mainRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    Promise.all([
+      read<Library>("/api/library", abort.signal),
+      read<Collection[]>("/api/collections", abort.signal),
+    ])
+      .then(([lib, items]) => {
+        setLibrary(lib);
+        setCollections(items);
+        setLoadError("");
+      })
+      .catch((error) => {
+        if (!abort.signal.aborted) setLoadError(error.message);
+      });
+    return () => abort.abort();
+  }, [retry]);
+
+  useEffect(() => {
+    const events = new EventSource("/api/player/events");
+    // The first event on each connection is a fresh server snapshot.
+    events.onmessage = (event) => {
+      setPlayer(JSON.parse(event.data) as Player);
+      setLink("live");
+    };
+    events.onerror = () => setLink("offline");
+    return () => events.close();
+  }, []);
+
+  const featured =
+    collections.find((c) => c.name === "Chopin" && c.kind === "folder") ??
+    collections.find((c) => c.track_count > 0);
+  useEffect(() => {
+    if (!featured) return;
+    const abort = new AbortController();
+    const params = new URLSearchParams({
+      collection: featured.id,
+      limit: "60",
+      q: featured.name === "Chopin" ? "nocturne" : "",
+    });
+    read<Page>(`/api/tracks?${params}`, abort.signal)
+      .then((value) => setNocturnes(value.tracks))
+      .catch(() => {});
+    return () => abort.abort();
+  }, [featured]);
+
+  useEffect(() => {
+    if (view !== "search" && !(view === "library" && collection)) return;
+    const abort = new AbortController();
+    const params = new URLSearchParams({
+      limit: String(pageSize),
+      offset: String(page * pageSize),
+    });
+    if (view === "search") params.set("q", query.trim());
+    if (view === "library" && collection)
+      params.set("collection", collection.id);
+    const timeout = window.setTimeout(
+      () => {
+        read<Page>(`/api/tracks?${params}`, abort.signal)
+          .then((value) => {
+            setResult(value);
+            setTrackError("");
+          })
+          .catch((error) => {
+            if (!abort.signal.aborted) setTrackError(error.message);
+          });
+      },
+      view === "search" ? 150 : 0,
+    );
+    return () => {
+      window.clearTimeout(timeout);
+      abort.abort();
+    };
+  }, [view, collection, query, page, retry]);
+
+  useEffect(() => {
+    const el = modal.current;
+    if (panel && el && !el.open) el.showModal();
+    else if (!panel && el?.open) el.close();
+  }, [panel]);
+  useEffect(() => {
+    if (!notice) return;
+    const timeout = window.setTimeout(
+      () => setNotice(null),
+      notice.error ? 7500 : 3000,
+    );
+    return () => window.clearTimeout(timeout);
+  }, [notice]);
+
+  function navigate(next: View) {
+    if (next !== view || collection || page !== 0) setResult(null);
+    setView(next);
+    setCollection(null);
+    setTrackError("");
+    setPage(0);
+    setPanel(null);
+    window.scrollTo(0, 0);
+    if (next !== view && next !== "search")
+      requestAnimationFrame(() =>
+        mainRef.current?.focus({ preventScroll: true }),
+      );
+  }
+  function openCollection(next: Collection) {
+    setCollection(next);
+    setView("library");
+    setPage(0);
+    setResult(null);
+    setTrackError("");
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() =>
+      mainRef.current?.focus({ preventScroll: true }),
+    );
+  }
+  async function send(cmd: Command, message?: string) {
+    if (commandLock.current) return;
+    if (link !== "live") {
+      setNotice({
+        text: "The player is reconnecting. Try again once it is online.",
+        error: true,
+      });
+      return;
+    }
+    if (library?.requires_key && !key) {
+      navigate("settings");
+      setNotice({
+        text: "Enter your access key to control playback.",
+        error: true,
+      });
+      return;
+    }
+    commandLock.current = true;
+    setBusy(true);
+    try {
+      await control(cmd, key);
+      if (message) setNotice({ text: message, error: false });
+    } catch (error) {
+      setNotice({
+        text:
+          error instanceof Error ? error.message : "Cannot reach the player.",
+        error: true,
+      });
+    } finally {
+      commandLock.current = false;
+      setBusy(false);
+    }
+  }
+  const active = player?.track ?? null;
+  const status = player?.status ?? "idle";
+  const playing = status === "playing";
+  const queued = player?.queue ?? [];
+  const outputBlocked = player?.output.available === false;
+  const cannotSend = busy || link !== "live";
+  const preview = player?.output.mode !== "midi";
+  const preferred = accentNames
+    .map((name) =>
+      collections.find((c) => c.name === name && c.kind === "folder"),
+    )
+    .filter((item): item is Collection => !!item);
+  const featuredCards = [
+    ...preferred,
+    ...collections.filter((c) => !preferred.includes(c)),
+  ].slice(0, 4);
+  const picks = nocturnes.length
+    ? [...nocturnes]
+        .sort(
+          (a, b) =>
+            Number(/e[- ]flat.*op-0?9/i.test(b.title)) -
+            Number(/e[- ]flat.*op-0?9/i.test(a.title)),
+        )
+        .slice(0, 5)
+    : [];
+
+  function toggle() {
+    if (playing) void send({ action: "pause" });
+    else if (active || queued.length) void send({ action: "resume" });
+    else if (picks[0]) void send({ action: "play", track_id: picks[0].id });
+    else navigate("library");
+  }
+  function add(t: Track) {
+    void send({ action: "enqueue", track_id: t.id }, "Added to Up Next");
+  }
+  function tracks(items: Track[]) {
+    return (
+      <ul className="tracks">
+        {items.map((track, i) => (
+          <li
+            className={`track-row${active?.id === track.id && status !== "idle" ? " is-active" : ""}`}
+            key={track.id}
+          >
+            <button
+              className="row-play icon"
+              aria-label={`Play ${track.title}`}
+              title="Play now"
+              disabled={cannotSend || outputBlocked}
+              onClick={() => void send({ action: "play", track_id: track.id })}
+            >
+              {active?.id === track.id && playing ? (
+                <Radio size={18} />
+              ) : (
+                <>
+                  <span>
+                    {String(i + 1 + page * pageSize).padStart(2, "0")}
+                  </span>
+                  <Play
+                    className="row-play-icon"
+                    size={16}
+                    fill="currentColor"
+                  />
+                </>
+              )}
+            </button>
+            <div className="track-title">
+              <strong>{track.title}</strong>
+              <small>{track.collection}</small>
+            </div>
+            <span className="track-time">{duration(track.duration)}</span>
+            <button
+              className="icon queue-add"
+              aria-label={`Add ${track.title} to queue`}
+              title="Add to queue"
+              disabled={cannotSend}
+              onClick={() => add(track)}
+            >
+              <ListPlus size={19} />
+            </button>
+          </li>
+        ))}
+      </ul>
+    );
+  }
+  function cards(items: Collection[]) {
+    return (
+      <div className="card-grid">
+        {items.map((item) => (
+          <button
+            className="card"
+            key={item.id}
+            onClick={() => openCollection(item)}
+          >
+            <Sleeve name={item.name} />
+            <span className="card-label">
+              <span>
+                <strong>{item.name}</strong>
+                <small>
+                  {item.kind === "playlist"
+                    ? "Saved playlist"
+                    : (descriptions[accentNames.indexOf(item.name)] ??
+                      "MIDI collection")}{" "}
+                  · {number.format(item.track_count)} tracks
+                </small>
+              </span>
+              <ChevronRight size={17} />
+            </span>
+          </button>
+        ))}
+      </div>
+    );
+  }
+  function progress() {
+    return (
+      <div className="progress">
+        <time>{duration(player?.position ?? 0)}</time>
+        <progress
+          aria-label="Playback progress"
+          value={player?.position ?? 0}
+          max={player?.duration || 1}
+        />
+        <time>{duration(player?.duration ?? 0)}</time>
+      </div>
+    );
+  }
+  function transport() {
+    return (
+      <div className="transport">
+        <button
+          className="icon stop"
+          aria-label="Stop piano"
+          title="Stop piano"
+          onClick={() => void send({ action: "stop" })}
+          disabled={cannotSend || status === "idle"}
+        >
+          <Square size={17} />
+        </button>
+        <button
+          className="icon toggle"
+          aria-label={
+            playing ? "Pause" : status === "paused" ? "Resume" : "Play"
+          }
+          title={playing ? "Pause" : status === "paused" ? "Resume" : "Play"}
+          onClick={toggle}
+          disabled={cannotSend || outputBlocked}
+        >
+          {playing ? (
+            <Pause size={21} fill="currentColor" />
+          ) : (
+            <Play size={19} fill="currentColor" />
+          )}
+        </button>
+        <button
+          className="icon next"
+          aria-label="Play next queued track"
+          title="Next in queue"
+          disabled={cannotSend || outputBlocked || !queued.length}
+          onClick={() => void send({ action: "next" })}
+        >
+          <SkipForward size={19} />
+        </button>
+      </div>
+    );
+  }
+  const connectionText =
+    link === "live"
+      ? preview
+        ? "Preview mode"
+        : outputBlocked
+          ? "MIDI unavailable"
+          : "MIDI ready"
+      : link === "connecting"
+        ? "Connecting"
+        : "Reconnecting";
+
+  return (
+    <>
+      <a className="skip-link" href="#content">
+        Skip to content
+      </a>
+      <aside className="sidebar" aria-label="Sidebar">
+        <button className="brand" onClick={() => navigate("home")}>
+          <span className="brand-mark">
+            <Emblem size={27} />
+          </span>
+          <span>
+            <strong>Disklavier</strong>
+            <small>PIANO ROOM</small>
+          </span>
+        </button>
+        <div className="side-caption">DISCOVER</div>
+        <nav aria-label="Main navigation">
+          {nav.slice(0, 3).map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              className={view === id ? "nav-active" : ""}
+              aria-current={view === id ? "page" : undefined}
+              onClick={() => navigate(id)}
+            >
+              <Icon size={19} />
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="side-caption session-label">YOUR SESSION</div>
+        <nav aria-label="Session">
+          <button onClick={() => setPanel("queue")}>
+            <ListMusic size={19} />
+            Up Next{" "}
+            {queued.length > 0 && (
+              <span className="side-count">{queued.length}</span>
+            )}
+          </button>
+          <button
+            className={view === "settings" ? "nav-active" : ""}
+            aria-current={view === "settings" ? "page" : undefined}
+            onClick={() => navigate("settings")}
+          >
+            <Settings2 size={19} />
+            Settings
+          </button>
+        </nav>
+        <button className="side-device" onClick={() => navigate("settings")}>
+          <span className="device-icon">
+            <Emblem size={24} />
+          </span>
+          <span>
+            <strong>{preview ? "Preview output" : "Disklavier"}</strong>
+            <small>
+              <i
+                className={`dot ${link === "live" && !outputBlocked ? "ready" : ""}`}
+              />
+              {preview
+                ? "No piano connected"
+                : outputBlocked
+                  ? "Output unavailable"
+                  : "MIDI output ready"}
+            </small>
+          </span>
+        </button>
+      </aside>
+      <div className="page-wrap">
+        <header className="topbar">
+          <button
+            className="mobile-brand brand"
+            onClick={() => navigate("home")}
+          >
+            <span className="brand-mark">
+              <Emblem size={23} />
+            </span>
+            <strong>Disklavier</strong>
+          </button>
+          <span className="breadcrumb">
+            <span>Piano Room</span>
+            <ChevronRight size={13} />
+            {collection?.name ?? nav.find((n) => n.id === view)?.label}
+          </span>
+          <div className="top-actions">
+            <button
+              className="status-chip"
+              onClick={() => navigate("settings")}
+            >
+              <i
+                className={`dot ${link === "live" && !outputBlocked ? "ready" : ""}`}
+              />
+              {connectionText}
+            </button>
+            <button
+              aria-label="Settings"
+              title="Settings"
+              className="icon top-settings"
+              onClick={() => navigate("settings")}
+            >
+              <Settings2 size={18} />
+            </button>
+          </div>
+        </header>
+        <main id="content" tabIndex={-1} ref={mainRef}>
+          {loadError && (
+            <div className="inline-alert" role="alert">
+              {loadError}{" "}
+              <button
+                className="text-button"
+                onClick={() => setRetry((n) => n + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+          {view === "home" && (
+            <>
+              <section className="page-heading home-heading">
+                <div>
+                  <p className="eyebrow">
+                    <span /> LOCAL MIDI LIBRARY
+                  </p>
+                  <h1>Piano Room</h1>
+                  <p>Browse your library and play it on your Disklavier.</p>
+                </div>
+                {library && (
+                  <span className="library-count">
+                    <Music2 size={16} />
+                    {number.format(library.track_count)} tracks <span>·</span>{" "}
+                    {library.collection_count} collections
+                  </span>
+                )}
+              </section>
+              <section className="hero" aria-label="Featured collection">
+                <HeroArt />
+                <div className="hero-content">
+                  <p className="eyebrow">
+                    <span /> FEATURED COLLECTION
+                  </p>
+                  <h2>
+                    {featured?.name === "Chopin" || !featured ? (
+                      <>
+                        Chopin
+                        <br className="small-break" /> After Dark
+                      </>
+                    ) : (
+                      featured.name
+                    )}
+                  </h2>
+                  <p>
+                    {featured?.name === "Chopin" || !featured
+                      ? "Explore Chopin’s nocturnes and other solo piano works."
+                      : "Browse the pieces in your featured collection."}
+                  </p>
+                  <div className="hero-actions">
+                    <button
+                      className="primary"
+                      disabled={cannotSend || outputBlocked || !picks[0]}
+                      onClick={() =>
+                        picks[0] &&
+                        void send({ action: "play", track_id: picks[0].id })
+                      }
+                    >
+                      <Play size={15} fill="currentColor" /> Play selection
+                    </button>
+                    <button
+                      className="hero-link"
+                      disabled={!featured}
+                      onClick={() => featured && openCollection(featured)}
+                    >
+                      View collection <ArrowRight size={15} />
+                    </button>
+                  </div>
+                </div>
+                <span className="hero-index">01 / THE PIANO COLLECTION</span>
+              </section>
+              <section className="home-section">
+                <div className="section-heading">
+                  <div>
+                    <h2>Featured collections</h2>
+                    <p>Explore folders from your MIDI library.</p>
+                  </div>
+                  <button
+                    className="text-button"
+                    onClick={() => navigate("library")}
+                  >
+                    View library <ArrowRight size={16} />
+                  </button>
+                </div>
+                {featuredCards.length ? (
+                  cards(featuredCards)
+                ) : (
+                  <p className="muted">
+                    {library
+                      ? "No collections were found."
+                      : "Loading collections…"}
+                  </p>
+                )}
+              </section>
+              {picks.length > 0 && (
+                <section className="home-section">
+                  <div className="section-heading">
+                    <div>
+                      <h2>
+                        {featured?.name === "Chopin"
+                          ? "Start with the nocturnes"
+                          : "From the featured collection"}
+                      </h2>
+                      <p>Play a piece now or save it for Up Next.</p>
+                    </div>
+                  </div>
+                  {tracks(picks)}
+                </section>
+              )}
+              {!!player?.recent.length && (
+                <section className="home-section">
+                  <div className="section-heading">
+                    <div>
+                      <h2>Recently played</h2>
+                      <p>This session on the player.</p>
+                    </div>
+                  </div>
+                  {tracks(player.recent)}
+                </section>
+              )}
+            </>
+          )}
+          {view === "library" && (
+            <>
+              <section className="page-heading">
+                <div>
+                  {collection ? (
+                    <button
+                      className="text-button back"
+                      onClick={() => navigate("library")}
+                    >
+                      <ArrowLeft size={16} /> Your library
+                    </button>
+                  ) : (
+                    <p className="eyebrow">
+                      <span /> THE COLLECTION
+                    </p>
+                  )}
+                  <h1>{collection?.name ?? "Your library"}</h1>
+                  <p>
+                    {collection
+                      ? `${number.format(collection.track_count)} tracks · ${collection.kind === "playlist" ? "Saved playlist" : "MIDI collection"}`
+                      : "Browse folders and saved playlists."}
+                  </p>
+                </div>
+                {collection && <Sleeve name={collection.name} small />}
+              </section>
+              {!collection &&
+                (collections.length ? (
+                  cards(collections)
+                ) : (
+                  <p className="muted">
+                    {library
+                      ? "No music found. Add MIDI files to the library and restart the player."
+                      : "Loading collections…"}
+                  </p>
+                ))}
+            </>
+          )}
+          {view === "search" && (
+            <section className="page-heading search-heading">
+              <div>
+                <p className="eyebrow">
+                  <span /> FIND A PIECE
+                </p>
+                <h1>Search</h1>
+                <p>Find a piece by title or collection name.</p>
+              </div>
+              <label className="search-box">
+                <Search size={21} />
+                <input
+                  type="search"
+                  autoFocus
+                  placeholder="Try Nocturne, Bach, or Jazz"
+                  aria-label="Search the MIDI library"
+                  maxLength={120}
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setResult(null);
+                    setTrackError("");
+                    setPage(0);
+                  }}
+                />
+              </label>
+            </section>
+          )}
+          {(view === "search" || (view === "library" && collection)) && (
+            <section aria-label="Track results">
+              {trackError ? (
+                <div className="inline-alert" role="alert">
+                  {trackError}{" "}
+                  <button
+                    className="text-button"
+                    onClick={() => setRetry((n) => n + 1)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : !result ? (
+                <p className="muted">Loading tracks…</p>
+              ) : !result.total ? (
+                <div className="empty">
+                  <Music2 size={28} />
+                  <h2>
+                    {query && view === "search"
+                      ? "No matching tracks"
+                      : "No playable tracks"}
+                  </h2>
+                  <p>
+                    {view === "search"
+                      ? "Try a different title or search by collection."
+                      : "This collection doesn’t have any playable files."}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <p className="result-count">
+                    {number.format(result.total)}{" "}
+                    {result.total === 1 ? "track" : "tracks"}
+                  </p>
+                  {tracks(result.tracks)}
+                  {result.total > pageSize && (
+                    <div className="pager">
+                      <button
+                        className="secondary"
+                        disabled={page === 0}
+                        onClick={() => {
+                          setResult(null);
+                          setPage((n) => n - 1);
+                        }}
+                      >
+                        <ArrowLeft size={16} /> Previous
+                      </button>
+                      <span>
+                        Page {page + 1} of {Math.ceil(result.total / pageSize)}
+                      </span>
+                      <button
+                        className="secondary"
+                        disabled={(page + 1) * pageSize >= result.total}
+                        onClick={() => {
+                          setResult(null);
+                          setPage((n) => n + 1);
+                        }}
+                      >
+                        Next <ArrowRight size={16} />
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
+          )}
+          {view === "settings" && (
+            <>
+              <section className="page-heading">
+                <div>
+                  <p className="eyebrow">
+                    <span /> PLAYER SETUP
+                  </p>
+                  <h1>Settings</h1>
+                  <p>Check your connection and manage access to the piano.</p>
+                </div>
+              </section>
+              <div className="settings-grid">
+                <section className="setting">
+                  <Radio size={22} />
+                  <h2>Connections</h2>
+                  <dl>
+                    <div>
+                      <dt>Website</dt>
+                      <dd>{link === "live" ? "Connected" : "Reconnecting"}</dd>
+                    </div>
+                    <div>
+                      <dt>Piano output</dt>
+                      <dd>{player?.output.label ?? "Unknown"}</dd>
+                    </div>
+                  </dl>
+                  <p>
+                    {preview
+                      ? "This preview simulates the piano. Play, pause and queue work, but no MIDI is sent and there is no browser audio."
+                      : (player?.output.error ??
+                        "This player is configured to send MIDI to the selected output. Change the port in the host configuration.")}
+                  </p>
+                </section>
+                <section className="setting">
+                  <LibraryBig size={22} />
+                  <h2>Library</h2>
+                  <dl>
+                    <div>
+                      <dt>Catalog source</dt>
+                      <dd>
+                        {library?.source === "postgres"
+                          ? "PostgreSQL + files"
+                          : "Local files"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Playable tracks</dt>
+                      <dd>
+                        {library ? number.format(library.track_count) : "–"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Index notices</dt>
+                      <dd>{library?.issue_count ?? "–"}</dd>
+                    </div>
+                  </dl>
+                  <p>
+                    The index is read-only. Run <code>index --dry-run</code> on
+                    the host for details.
+                  </p>
+                </section>
+                {library?.requires_key && (
+                  <section className="setting">
+                    <Settings2 size={22} />
+                    <h2>Playback access</h2>
+                    <p>
+                      Enter the access key from the player’s host configuration.
+                      It is saved for this tab session.
+                    </p>
+                    <label className="key-input">
+                      Access key
+                      <input
+                        type="password"
+                        value={keyInput}
+                        onChange={(e) => setKeyInput(e.target.value)}
+                        autoComplete="off"
+                      />
+                    </label>
+                    <button
+                      className="primary"
+                      onClick={() => {
+                        const value = keyInput.trim();
+                        sessionStorage.setItem("disklavier-key", value);
+                        setKey(value);
+                        setNotice({
+                          text: value
+                            ? "Access key saved for this tab."
+                            : "Access key removed.",
+                          error: false,
+                        });
+                      }}
+                    >
+                      Save access key
+                    </button>
+                  </section>
+                )}
+                <section className="setting">
+                  <CircleHelp size={22} />
+                  <h2>Using the player</h2>
+                  <p>
+                    Play now starts a piece immediately. Up Next is shared by
+                    everyone using this player. If the piano becomes
+                    unresponsive, use its local controls and check the MIDI
+                    connection.
+                  </p>
+                </section>
+              </div>
+            </>
+          )}
+        </main>
+      </div>
+      <footer className="player" aria-label="Playback controls">
+        <button
+          className="player-info"
+          onClick={() => setPanel("now")}
+          aria-label="Open Now Playing"
+        >
+          <span className="player-cover">
+            {active ? (
+              <Sleeve name={active.collection} small />
+            ) : (
+              <Emblem size={25} />
+            )}
+          </span>
+          <span>
+            <strong>{active?.title ?? "Nothing playing"}</strong>
+            <small>
+              {active
+                ? `${status === "paused" ? "Paused · " : status === "idle" ? "Stopped · " : ""}${active.collection}`
+                : "Choose a track to begin"}
+            </small>
+          </span>
+        </button>
+        <div className="player-center">
+          {transport()}
+          {progress()}
+        </div>
+        <button
+          className="icon open-queue"
+          aria-label="Open Up Next"
+          title="Up Next"
+          onClick={() => setPanel("queue")}
+        >
+          <ListMusic size={22} />
+          {queued.length > 0 && <span>{queued.length}</span>}
+        </button>
+      </footer>
+      <nav className="mobile-nav" aria-label="Mobile navigation">
+        {nav.map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            className={view === id ? "nav-active" : ""}
+            aria-current={view === id ? "page" : undefined}
+            onClick={() => navigate(id)}
+          >
+            <Icon size={19} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+      <dialog
+        ref={modal}
+        className="drawer"
+        onClose={() => setPanel(null)}
+        onClick={(e) => {
+          if (e.target === modal.current) setPanel(null);
+        }}
+        aria-labelledby="drawer-title"
+      >
+        <div className="drawer-inner">
+          <header>
+            <div>
+              <p className="eyebrow">
+                <span /> SHARED PLAYER
+              </p>
+              <h2 id="drawer-title">
+                {panel === "queue" ? "Up Next" : "Now Playing"}
+              </h2>
+            </div>
+            <button
+              className="icon"
+              aria-label="Close player panel"
+              onClick={() => setPanel(null)}
+            >
+              <X size={21} />
+            </button>
+          </header>
+          {panel === "now" ? (
+            <>
+              <div className="now-cover">
+                {active ? (
+                  <Sleeve name={active.collection} />
+                ) : (
+                  <Emblem size={76} />
+                )}
+              </div>
+              <h3>{active?.title ?? "Nothing playing"}</h3>
+              <p className="muted">
+                {active?.collection ?? "Find a piece in your library."}
+                {preview ? " · Preview output" : ""}
+              </p>
+              {progress()}
+              {transport()}
+              <button
+                className="secondary drawer-queue"
+                onClick={() => setPanel("queue")}
+              >
+                <ListMusic size={19} /> Up Next ({queued.length})
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="queue-current">
+                <small>NOW PLAYING</small>
+                <strong>{active?.title ?? "Nothing playing"}</strong>
+              </div>
+              {queued.length > 0 ? (
+                <>
+                  <div className="queue-heading">
+                    <span>
+                      {queued.length} {queued.length === 1 ? "track" : "tracks"}{" "}
+                      in queue
+                    </span>
+                    <button
+                      className="text-button"
+                      disabled={cannotSend}
+                      onClick={() =>
+                        void send({ action: "clear" }, "Queue cleared")
+                      }
+                    >
+                      Clear queue
+                    </button>
+                  </div>
+                  <ul className="queue-list">
+                    {queued.map(({ track: t, id }) => (
+                      <li key={id}>
+                        <Sleeve name={t.collection} small />
+                        <div>
+                          <strong>{t.title}</strong>
+                          <small>{t.collection}</small>
+                        </div>
+                        <button
+                          className="icon"
+                          aria-label={`Remove ${t.title} from queue`}
+                          disabled={cannotSend}
+                          onClick={() =>
+                            void send({ action: "remove", entry_id: id })
+                          }
+                        >
+                          <X size={18} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                <div className="empty">
+                  <ListMusic size={28} />
+                  <h3>Your queue is empty</h3>
+                  <p>Use Add to queue on any track.</p>
+                  <button
+                    className="secondary"
+                    onClick={() => navigate("library")}
+                  >
+                    Browse library <ArrowRight size={17} />
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+          {notice && (
+            <div
+              className={`drawer-notice ${notice.error ? "error" : ""}`}
+              role={notice.error ? "alert" : "status"}
+            >
+              {notice.text}
+            </div>
+          )}
+        </div>
+      </dialog>
+      {notice && !panel && (
+        <div
+          className={`toast ${notice.error ? "error" : ""}`}
+          role={notice.error ? "alert" : "status"}
+        >
+          {notice.text}
+          <button
+            className="icon"
+            aria-label="Dismiss message"
+            onClick={() => setNotice(null)}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<App />);

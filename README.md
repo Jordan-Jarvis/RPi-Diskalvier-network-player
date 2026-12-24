@@ -1,4 +1,27 @@
 # RPi-Diskalvier-network-player
+
+## Rust web player preview
+
+The new player keeps the MIDI library untouched and can read the existing PostgreSQL schema. For a silent preview from the repository root (Node 22.12+ and current stable Rust):
+
+```sh
+(cd web && npm ci && npm run build)
+cargo run --locked --manifest-path backend/Cargo.toml -- serve
+```
+
+Open **http://127.0.0.1:8079/**. Browse, search, play/pause, and queue tracks; this mode sends no MIDI and produces no audio. Multiple tabs share the same player. Ctrl+C stops the server.
+
+```sh
+cargo run --locked --manifest-path backend/Cargo.toml -- index --dry-run
+cargo test --locked --manifest-path backend/Cargo.toml
+cargo build --locked --manifest-path backend/Cargo.toml
+(cd web && npx playwright install chromium && npm test)
+```
+
+For an existing PostgreSQL catalog, a LAN install, and physical MIDI, see the [deployment and data preservation guide](deploy/README.md) and the [Raspberry Pi 3 setup notes](deploy/raspberry-pi-3.md). The original Python project is retained below for reference and rollback.
+
+## Legacy Python project
+
 (inspired by Florian Bador)
 This player allows for a Raspberry Pi to host a Midi player/recorder server. This plays using the serial MIDI port used for various instruments and DOES NOT CONTAIN A SYNTHYSIZER! It was designed to update a player piano from Yamaha that still took floppy disks for playback. You can route it to a local synth like timidity if you need support for a synth.
 It has a web interface and REST support for future Alexa and Google home integration.
