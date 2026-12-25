@@ -1,0 +1,34 @@
+[Unit]
+Description=Disklavier local MIDI player
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=disklavier
+Group=disklavier
+SupplementaryGroups=audio
+EnvironmentFile=/etc/disklavier/player.env
+StateDirectory=disklavier
+StateDirectoryMode=0700
+WorkingDirectory=/opt/disklavier
+ExecStart=/opt/disklavier/disklavier-player serve
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=12
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+DevicePolicy=closed
+DeviceAllow=/dev/snd/seq rw
+UMask=0077
+# The website adds, renames and moves songs here. The disklavier account must own this folder
+# (sudo chown -R disklavier:disklavier /srv/disklavier/music). Remove the line for a read-only library.
+ReadWritePaths=-/srv/disklavier/music
+
+[Install]
+WantedBy=multi-user.target
